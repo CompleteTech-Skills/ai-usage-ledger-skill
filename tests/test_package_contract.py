@@ -52,9 +52,16 @@ class PackageContractTests(unittest.TestCase):
                 self.manifest[field] = original
 
     def test_json_and_missing_fields(self):
-        for text in ("{", "[]", "null", "{}", '{"private":true,"private":false}'):
-            (self.root / "skill-package.json").write_text(text, encoding="utf-8")
+        manifest_path = self.root / "skill-package.json"
+        for text in ("{", "[]", "null", "{}"):
+            manifest_path.write_text(text, encoding="utf-8")
             self.assertTrue(package.validate(self.root))
+
+        self.save()
+        self.assertEqual(package.validate(self.root), [])
+        text = json.dumps(self.manifest)[:-1] + ', "private": true}'
+        manifest_path.write_text(text, encoding="utf-8")
+        self.assertIn("duplicate JSON key: private", package.validate(self.root))
 
     def test_paths_and_links(self):
         for value in ("../escape", "/escape", "C:/escape", "a\\b", "./example.md", "a//b", "bad\npath", "missing.md"):
