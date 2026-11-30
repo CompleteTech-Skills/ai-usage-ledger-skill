@@ -277,25 +277,6 @@ class GooseTests(unittest.TestCase):
         self.conn.commit()
         self.assertEqual(len(self.collect()[0]), 2)
 
-    def test_concurrent_commit_during_copy_retries_without_partial_events(self):
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        invocation(self.conn)
-        original = goose._fingerprint
-        changed = False
-
-        def copy_then_commit(source, destination=None):
-            nonlocal changed
-            result = original(source, destination)
-            if destination is not None and not changed:
-                changed = True
-                invocation(self.conn)
-            return result
-
-        with mock.patch.object(goose, "_fingerprint", side_effect=copy_then_commit):
-            events, info = self.collect()
-        self.assertEqual(len(events), 2)
-        self.assertEqual(info["status"], "ok")
-
     def test_continuous_source_change_fails_closed_and_cleans_snapshot(self):
         invocation(self.conn)
         original = goose._fingerprint
@@ -314,7 +295,7 @@ class GooseTests(unittest.TestCase):
         self.assertEqual(info["status"], "source_changed_retry")
         self.assertEqual(list(temp_root.iterdir()), [])
 
-    def test_separate_writer_commits_between_snapshot_reads(self):
+    def test_snapshot_retries_when_a_separate_writer_commits_after_wal_copy(self):
         self.conn.execute("PRAGMA journal_mode=WAL")
         invocation(self.conn)
         original = goose._fingerprint
@@ -335,11 +316,12 @@ class GooseTests(unittest.TestCase):
         thread = threading.Thread(target=writer)
         thread.start()
         triggered = False
+        wal = self.db.with_name(self.db.name + "-wal")
 
         def capture(source, destination=None):
             nonlocal triggered
             result = original(source, destination)
-            if destination is not None and not triggered:
+            if destination is not None and source == wal and not triggered:
                 triggered = True
                 start.set()
                 self.assertTrue(done.wait(10))
