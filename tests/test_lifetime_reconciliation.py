@@ -90,7 +90,7 @@ class LifetimeTests(unittest.TestCase):
 
     def run_data(self, rows, snapshots=(), evidence_rows=(), archive=(), end=DAY4):
         path = input_file(self.root / "counters.json", list(snapshots), list(evidence_rows))
-        inputs = lifetime.read_inputs([path, path])
+        inputs = lifetime.read_inputs([path])
         return lifetime.reconcile(rows, archive, inputs, datetime.fromisoformat(end.replace("Z", "+00:00")), True, [])
 
     def test_scope_and_attribution_at_provider_cutoff(self):
@@ -152,8 +152,16 @@ class LifetimeTests(unittest.TestCase):
         self.assertEqual({row["path"] for row in data["duplicate_sources"][0]["paths"]},
                          {shared["src"], copied["src"]})
 
-    def test_import_rejects_bad_evidence_and_conflicting_snapshots(self):
-        path = input_file(self.root / "input.json", [snapshot("a", 12), snapshot("a", 13)], [])
+    def test_import_coalesces_identical_records_and_rejects_conflicts(self):
+        snapshots = [snapshot("a", 12)]
+        attribution = [evidence("a", "host")]
+        path = input_file(self.root / "input.json", snapshots, attribution)
+        duplicate = input_file(self.root / "duplicate.json", snapshots, attribution)
+        combined = lifetime.read_inputs([path, duplicate])
+        self.assertEqual(len(combined["snapshots"]), 1)
+        self.assertEqual(len(combined["account_evidence"]), 1)
+
+        path = input_file(path, [*snapshots, snapshot("a", 13)], [])
         with self.assertRaisesRegex(ValueError, "conflicting provider snapshots"):
             lifetime.read_inputs([path])
         path = input_file(path, [], [evidence("a", "host", basis="creator_tag")])
