@@ -10,7 +10,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -55,20 +55,26 @@ class BoundsTests(unittest.TestCase):
         self.assertEqual(report.parse_scope("today", tz=TZ, now=early).start,
                          datetime(2024, 6, 14, 4, tzinfo=UTC))
 
-    def test_date_end_includes_local_day_and_excludes_next_midnight(self):
-        scope = report.parse_scope("2024-06-15", "2024-06-15", TZ, NOW)
-        self.assertEqual(scope.end, datetime(2024, 6, 16, 4, tzinfo=UTC))
-        self.assertFalse(scope.end_inclusive)
-        self.assertTrue(scope.contains(datetime(2024, 6, 16, 3, 59, 59, 999999, tzinfo=UTC)))
-        self.assertFalse(scope.contains(scope.end))
-
-    def test_timestamp_end_is_inclusive_to_microsecond(self):
-        scope = report.parse_scope("2024-06-15T00:00:00", "2024-06-15T12:30:01.123456-04:00", TZ, NOW)
-        self.assertEqual(scope.end, NOW)
-        self.assertTrue(scope.contains(NOW))
-        self.assertFalse(scope.contains(NOW.replace(microsecond=123457)))
-        same = report.parse_scope("2024-06-15T04:00:00Z", "2024-06-15T00:00:00-04:00", TZ, NOW)
-        self.assertTrue(same.contains(same.start))
+    def test_local_dates_and_exact_times_keep_distinct_end_membership(self):
+        midnight = datetime(2024, 6, 15, 4, tzinfo=UTC)
+        exact_start = datetime(2024, 6, 15, 13, 12, 0, 345678, tzinfo=UTC)
+        microsecond = timedelta(microseconds=1)
+        cases = (
+            ("2024-06-15", "2024-06-15", midnight, midnight + timedelta(days=1), (True, False, False)),
+            ("2024-06-15T09:12:00.345678", "2024-06-15T12:30:01.123456-04:00",
+             exact_start, NOW, (True, True, False)),
+            ("2024-06-15T04:00:00Z", "2024-06-15T00:00:00-04:00",
+             midnight, midnight, (False, True, False)),
+        )
+        for since, until, start, end, membership in cases:
+            with self.subTest(since=since, until=until):
+                scope = report.parse_scope(since, until, TZ, NOW)
+                self.assertEqual((scope.start, scope.end, scope.end_inclusive),
+                                 (start, end, membership[1]))
+                self.assertFalse(scope.contains(start - microsecond))
+                self.assertTrue(scope.contains(start))
+                around_end = (end - microsecond, end, end + microsecond)
+                self.assertEqual(tuple(scope.contains(t) for t in around_end), membership)
 
     def test_dst_days_are_23_and_25_hours(self):
         spring = report.parse_scope("2024-03-10", "2024-03-10", TZ, NOW)
