@@ -185,7 +185,7 @@ class MuseTests(unittest.TestCase):
             mu.scan(self.config)
         self.assertEqual(self.rows(), [])
 
-    def test_completion_status_change_conflicts_after_ingestion(self):
+    def test_completion_status_conflict_preserves_store_and_allows_recovery(self):
         for status in ("interrupted", "failed", "cancelled"):
             for reverse in (False, True):
                 with self.subTest(status=status, reverse=reverse):
@@ -199,35 +199,23 @@ class MuseTests(unittest.TestCase):
                     path = str(self.root / (status + str(reverse) + ".sqlite"))
                     store = ledger_store.Store.open("sqlite", path)
                     try:
+                        with self.assertRaisesRegex(ValueError, "conflicting"):
+                            store.ingest_verified_events([first, second])
+                        self.assertEqual(list(store.iter_events()), [])
                         self.assertEqual(store.ingest_verified_events([first]), (1, 0))
                     finally:
                         store.close()
                     store = ledger_store.Store.open("sqlite", path)
                     try:
-                        extra = mu.normalize(fixture(response_id="d" * 64), self.source)
-                        with self.assertRaisesRegex(ValueError, "conflicting"):
-                            store.ingest_verified_events([extra, second])
                         rows = list(store.iter_events())
                         self.assertEqual(len(rows), 1)
                         self.assertEqual(rows[0]["status"], first["status"])
                         self.assertEqual(rows[0]["usage_pricing_eligible"], first["usage_pricing_eligible"])
-                        self.assertEqual(store.ingest_verified_events([first]), (0, 1))
-                    finally:
-                        store.close()
-
-    def test_completion_status_change_conflicts_in_first_batch(self):
-        for status in ("interrupted", "failed", "cancelled"):
-            for reverse in (False, True):
-                with self.subTest(status=status, reverse=reverse):
-                    original = fixture(status=status)
-                    completed = dict(original, invocation_id=str(uuid.uuid4()), status="completed")
-                    records = [completed, original] if reverse else [original, completed]
-                    path = str(self.root / (status + str(reverse) + ".sqlite"))
-                    store = ledger_store.Store.open("sqlite", path)
-                    try:
+                        extra = mu.normalize(fixture(response_id="d" * 64), self.source)
                         with self.assertRaisesRegex(ValueError, "conflicting"):
-                            store.ingest_verified_events([mu.normalize(row, self.source) for row in records])
-                        self.assertEqual(list(store.iter_events()), [])
+                            store.ingest_verified_events([extra, second])
+                        self.assertEqual(list(store.iter_events()), rows)
+                        self.assertEqual(store.ingest_verified_events([first]), (0, 1))
                     finally:
                         store.close()
 
