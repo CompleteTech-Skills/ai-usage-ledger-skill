@@ -1,0 +1,82 @@
+{
+ "outputs": {
+  "README.md": {
+   "bytes": 11655,
+   "fingerprint": "bb87a58e73dc702cea1984d0bc2170795c2d351bb07b818377418a864a8a4da4",
+   "repository_id": 1362947747,
+   "sha256": "5c81730d15a51294523c8360f1cec17a912a08044e23ad6c1a5af9cb4462331a",
+   "staged_description": {
+    "live_description_sha256": "2f84c4cac271b7afa8c19b7d1938d595a2ce58f108a6934cd9bef67820aafb0e",
+    "sha256": "1bcd36399588174b6a1ec52303d09274b96221405946de926106e3fe293e36c4",
+    "text": "Compile a CompleteTech LLC usage and cost ledger from local coding-agent records."
+   },
+   "tagline_sha256": "1396edd259728fe47457c820602d91f8d68e7d4ebf5dafe19bfe3f13d3042346"
+  },
+  "banner.png": {
+   "bytes": 71544,
+   "chips": [
+    {
+     "box": [
+      520,
+      256.4,
+      96.1,
+      38
+     ],
+     "kind": "key",
+     "source": "cli",
+     "text": "Python"
+    },
+    {
+     "box": [
+      628.1,
+      256.4,
+      80.1,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "Tests"
+    },
+    {
+     "box": [
+      720.2,
+      256.4,
+      147.3,
+      38
+     ],
+     "kind": "attr",
+     "source": "cli",
+     "text": "CI workflows"
+    }
+   ],
+   "fingerprint": "a6574ea7ba4539de28772e9e9c25971ebdb48f2cc8e5b92be70e9a44a641ea29",
+   "icon_source": "cli",
+   "px": [
+    1280,
+    360
+   ],
+   "repository_id": 1362947747,
+   "scale": 1,
+   "sha256": "5d8acba02d11dd8ce17414162b26100dd7941037469de2c35eb67de7cc2db4d2",
+   "staged_description": {
+    "live_description_sha256": "2f84c4cac271b7afa8c19b7d1938d595a2ce58f108a6934cd9bef67820aafb0e",
+    "sha256": "1bcd36399588174b6a1ec52303d09274b96221405946de926106e3fe293e36c4",
+    "text": "Compile a CompleteTech LLC usage and cost ledger from local coding-agent records."
+   }
+  },
+  "card.svg": {
+   "bytes": 24165,
+   "fingerprint": "a6574ea7ba4539de28772e9e9c25971ebdb48f2cc8e5b92be70e9a44a641ea29",
+   "repository_id": 1362947747,
+   "sha256": "617cf5078b087dc1d22380af4f2e65473786be668be4c9357c52eb411804de7a",
+   "staged_description": {
+    "live_description_sha256": "2f84c4cac271b7afa8c19b7d1938d595a2ce58f108a6934cd9bef67820aafb0e",
+    "sha256": "1bcd36399588174b6a1ec52303d09274b96221405946de926106e3fe293e36c4",
+    "text": "Compile a CompleteTech LLC usage and cost ledger from local coding-agent records."
+   }
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}
