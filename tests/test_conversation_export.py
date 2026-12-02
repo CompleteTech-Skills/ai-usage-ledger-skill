@@ -36,24 +36,43 @@ class ConversationExportTests(unittest.TestCase):
         return path
 
     def test_codex_full_ordered_messages_tools_and_mirrors(self):
-        rows = [{"type": "session_meta", "payload": {"id": "conversation-1"}},
-                {"type": "event_msg", "payload": {"type": "user_message", "id": "user-1", "message": "repeat"}},
-                codex_message("user", "repeat"), codex_message("assistant", "I will inspect it."),
-                {"type": "event_msg", "payload": {"type": "agent_message", "id": "assistant-1", "message": "I will inspect it."}},
-                {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "call-1", "arguments": '{"cmd":"synthetic"}'}},
-                {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": "complete tool output\nsecond line"}},
-                codex_message("user", "repeat"), codex_message("assistant", "Finished."),
-                {"type": "event_msg", "payload": {"type": "token_count", "info": {}}}]
-        rows[2]["payload"]["id"] = "user-1"
-        rows[3]["payload"]["id"] = "assistant-1"
+        user = codex_message("user", "repeat")
+        user["payload"]["id"] = "user-1"
+        assistant = codex_message("assistant", "I will inspect it.")
+        assistant["payload"]["id"] = "assistant-1"
+        final = codex_message("assistant", "Finished.")
+        final["payload"]["phase"] = "final_answer"
+        rows = [
+            {"type": "session_meta", "payload": {"id": "conversation-1"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "id": "user-1", "message": "repeat"}},
+            user,
+            assistant,
+            {"type": "event_msg", "payload": {"type": "agent_message", "id": "assistant-1", "message": "I will inspect it."}},
+            {"type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "call-1", "arguments": '{"cmd":"synthetic"}'}},
+            {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "call-1", "output": "complete tool output\nsecond line"}},
+            {"type": "response_item", "payload": {"type": "web_search_call", "id": "w1", "action": {"query": "synthetic"}}},
+            codex_message("user", "repeat"),
+            final,
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {}}},
+        ]
         source = self.source(rows, "rollout.jsonl")
         original = source.read_bytes()
         result = conversation.gather([source])
         messages = result["messages"]
-        self.assertEqual([row["role"] for row in messages], ["user", "assistant", "assistant", "tool", "user", "assistant"])
+        self.assertEqual([row["role"] for row in messages], ["user", "assistant", "assistant", "tool", "assistant", "user", "assistant"])
+        self.assertEqual(messages[0]["content"], user["payload"]["content"])
+        self.assertEqual(messages[5]["content"], user["payload"]["content"])
         self.assertEqual(messages[2]["content"]["arguments"], '{"cmd":"synthetic"}')
         self.assertEqual(messages[3]["content"], "complete tool output\nsecond line")
-        self.assertEqual(sum(conversation.text_content(row["content"]) == "repeat" for row in messages), 2)
+        self.assertEqual(messages[4]["native_type"], "web_search_call")
+        self.assertEqual(messages[4]["content"]["action"], {"query": "synthetic"})
+        self.assertEqual(messages[-1]["phase"], "final_answer")
+        for message, expected_mirror in (
+            (messages[0], ("user-1", 2, "repeat")),
+            (messages[1], ("assistant-1", 5, "I will inspect it.")),
+        ):
+            mirrors = [(event["id"], event["record"], event["content"]) for event in message["ui_events"]]
+            self.assertEqual(mirrors, [expected_mirror])
         self.assertTrue(all(row["session"] == "conversation-1" for row in messages))
         self.assertEqual(result["sources"][0]["ignored_metadata"]["mirrored_ui_message"], 2)
         self.assertEqual(source.read_bytes(), original)
@@ -171,13 +190,6 @@ class ConversationExportTests(unittest.TestCase):
         messages = conversation.gather([generic])["messages"]
         self.assertEqual([row["role"] for row in messages], ["system", "assistant", "assistant", "tool"])
         self.assertEqual(messages[1]["thoughts"], [{"text": "stored thought"}])
-
-    def test_codex_builtin_tool_type_and_message_phase_are_retained(self):
-        rows = [{"type": "response_item", "payload": {"type": "web_search_call", "id": "w1", "action": {"query": "synthetic"}}},
-                {"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "final_answer", "content": "answer"}}]
-        messages = conversation.gather([self.source(rows, "builtin.jsonl")])["messages"]
-        self.assertEqual(messages[0]["native_type"], "web_search_call")
-        self.assertEqual(messages[1]["phase"], "final_answer")
 
     def test_standard_reasoning_and_citation_content_is_preserved(self):
         messages = [{"role": "assistant", "content": "Answer", "reasoning_content": "Recorded summary",
