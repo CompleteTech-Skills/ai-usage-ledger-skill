@@ -250,20 +250,35 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(results[0], results[1])
         self.assertEqual(results[1], results[2])
 
-    def test_partial_mini_swe_evidence_survives_each_store_and_report(self):
+    def test_mini_swe_evidence_survives_each_store_and_report(self):
+        source = self.base / "mini-swe-events.jsonl"
+        start = datetime(2024, 6, 15, 4, tzinfo=UTC)
+        records = [
+            event(start.isoformat(), tool="mini-swe-agent", partial=True, request_id="partial"),
+            event((start + timedelta(minutes=1)).isoformat(), tool="mini-swe-agent", partial=False,
+                  request_id="complete"),
+            event((start + timedelta(minutes=2)).isoformat(), tool="mini-swe-agent", request_id="legacy"),
+        ]
+        for minute, counts in enumerate(({"prompt_tokens": 100, "total_tokens": 150}, {"total_tokens": 17}), 3):
+            snapshot = mini_swe_usage.usage_snapshot(
+                {"id": "response-%d" % minute, "model": "synthetic-model",
+                 "created": (start + timedelta(minutes=minute)).timestamp(), "usage": counts},
+                backend="litellm")
+            records.append(mini_swe_usage.normalize(snapshot, "synthetic-host", source))
+        self.assertEqual([record["unclassified_tokens"] for record in records[-2:]], [50, 17])
+        for record in records:
+            record["unrelated_extra"] = "private-extra-never-export"
+        source.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+        warning = "mini-SWE usage has missing/conflicting source fields"
+        expected = {"calls": 5, "priced_calls": 5, "assumed_calls": 3, "assumed_tokens": 537,
+                    "total": 1277, "unclassified_tokens": 67, "input_uncached": 400, "output": 120}
         for kind in ("sqlite", "json", "csv"):
             with self.subTest(kind=kind):
                 path = self.base / ("mini-swe-" + kind)
-                source = self.base / ("mini-swe-" + kind + ".jsonl")
-                records = [event(tool="mini-swe-agent", partial=True, request_id="partial"),
-                           event(tool="mini-swe-agent", partial=False, request_id="complete"),
-                           event(tool="mini-swe-agent", request_id="legacy")]
-                for record in records:
-                    record["unrelated_extra"] = "private-extra-never-export"
-                source.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
                 store = ledger_store.Store.open(kind, str(path))
                 try:
-                    self.assertEqual(store.ingest_events_file(source), (3, 0))
+                    self.assertEqual(store.ingest_events_file(source), (5, 0))
                 finally:
                     store.close()
                 stored_files = [path] if kind == "sqlite" else list(path.iterdir())
@@ -273,70 +288,24 @@ class ArtifactTests(unittest.TestCase):
                        "report_config_path": str(self.report_config)}
 
                 out, data = self.generate(cfg)
-
-                self.assertEqual(data["totals"]["calls"], 3)
-                self.assertEqual(data["totals"]["priced_calls"], 3)
-                self.assertEqual(data["totals"]["assumed_calls"], 1)
-                self.assertEqual(data["totals"]["assumed_tokens"], 370)
-                self.assertEqual(data["by_tool"]["mini-swe-agent"]["assumed_calls"], 1)
-                self.assertAlmostEqual(data["pricing"]["assumed_share_of_priced_cost"], 1 / 3)
-                warning = "mini-SWE usage has missing/conflicting source fields"
-                self.assertIn(warning, data["pricing"]["exceptions"][0]["note"])
-                self.assertIn(warning, (out / "report.html").read_text(encoding="utf-8"))
-                with (out / "events.csv").open(encoding="utf-8", newline="") as fh:
-                    rows = list(csv.DictReader(fh))
-                self.assertEqual([row["pricing_status"] for row in rows], ["assumed", "priced", "priced"])
-                self.assertIn(warning, rows[0]["pricing_note"])
-                for output in out.iterdir():
-                    self.assertNotIn("private-extra-never-export", output.read_text(encoding="utf-8"))
-                for stored, original in before.items():
-                    self.assertEqual(stored.read_bytes(), original)
-
-    def test_explicit_unclassified_mini_swe_tokens_survive_each_store_and_report(self):
-        for kind in ("sqlite", "json", "csv"):
-            with self.subTest(kind=kind):
-                path = self.base / ("unclassified-" + kind)
-                source = self.base / ("unclassified-" + kind + ".jsonl")
-                records = []
-                for index, counts in enumerate(({"prompt_tokens": 100, "total_tokens": 150},
-                                                {"total_tokens": 17})):
-                    snapshot = mini_swe_usage.usage_snapshot(
-                        {"id": "response-%d" % index, "model": "synthetic-model",
-                         "created": datetime(2024, 6, 15, 4, tzinfo=UTC).timestamp(), "usage": counts},
-                        backend="litellm")
-                    record = mini_swe_usage.normalize(snapshot, "synthetic-host", source)
-                    record["unrelated_extra"] = "private-extra-never-export"
-                    records.append(record)
-                self.assertEqual([record["unclassified_tokens"] for record in records], [50, 17])
-                source.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
-                store = ledger_store.Store.open(kind, str(path))
-                try:
-                    self.assertEqual(store.ingest_events_file(source), (2, 0))
-                finally:
-                    store.close()
-                stored_files = [path] if kind == "sqlite" else list(path.iterdir())
-                before = {p: p.read_bytes() for p in stored_files}
-                cfg = {"store": {"kind": kind, "path": str(path)}, "timezone": TZ,
-                       "workdir": str(self.base / "work"), "pricing_path": str(self.prices),
-                       "report_config_path": str(self.report_config)}
-
-                out, data = self.generate(cfg)
-
-                self.assertEqual(data["totals"]["total"], 167)
-                self.assertEqual(data["totals"]["unclassified_tokens"], 67)
-                self.assertEqual(data["totals"]["input_uncached"], 100)
-                self.assertEqual(data["totals"]["output"], 0)
-                self.assertEqual(data["totals"]["assumed_calls"], 2)
-                self.assertEqual(data["by_tool"]["mini-swe-agent"]["unclassified_tokens"], 67)
-                self.assertEqual(data["by_model"]["synthetic-model"]["unclassified_tokens"], 67)
-                # Only the 100 categorized input tokens have an applicable rate.
-                self.assertAlmostEqual(data["totals"]["api_equivalent_usd"], .0002)
+                saved = json.loads((out / "report-data.json").read_text(encoding="utf-8"))
+                self.assertEqual(saved, data)
+                self.assertEqual({key: saved["totals"][key] for key in expected}, expected)
+                self.assertEqual(saved["by_tool"]["mini-swe-agent"]["assumed_calls"], 3)
+                self.assertEqual(saved["by_tool"]["mini-swe-agent"]["unclassified_tokens"], 67)
+                self.assertEqual(saved["by_model"]["synthetic-model"]["unclassified_tokens"], 67)
+                self.assertAlmostEqual(saved["totals"]["api_equivalent_usd"], .002435, places=12)
+                self.assertAlmostEqual(saved["pricing"]["assumed_share_of_priced_cost"], .000945 / .002435)
+                self.assertIn(warning, saved["pricing"]["exceptions"][0]["note"])
                 page = (out / "report.html").read_text(encoding="utf-8")
+                self.assertIn(warning, page)
                 self.assertIn("Unclassified tokens (excluded from pricing)", page)
                 with (out / "events.csv").open(encoding="utf-8", newline="") as fh:
                     rows = list(csv.DictReader(fh))
-                self.assertEqual([row["unclassified_tokens"] for row in rows], ["50", "17"])
-                self.assertEqual([row["pricing_status"] for row in rows], ["assumed", "assumed"])
+                self.assertEqual([row["pricing_status"] for row in rows],
+                                 ["assumed", "priced", "priced", "assumed", "assumed"])
+                self.assertEqual([row["unclassified_tokens"] for row in rows], ["0", "0", "0", "50", "17"])
+                self.assertIn(warning, rows[0]["pricing_note"])
                 for output in out.iterdir():
                     self.assertNotIn("private-extra-never-export", output.read_text(encoding="utf-8"))
                 for stored, original in before.items():
