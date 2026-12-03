@@ -219,10 +219,6 @@ def check_persistence_consent():
     onboarding_safe = r1.returncode == 0 and "Nothing was registered" in r1.stdout and "ignored" in r1.stderr and not os.path.exists(os.path.join(home, "schedule-consent.json")) and not os.path.exists(os.path.join(home, "run-ledger.cmd")) and not os.path.exists(os.path.join(home, "run-ledger.sh"))
     r2 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)  # no terminal, no consent
     refused = r2.returncode == 3 and "Not installed" in r2.stdout and "The scheduled entry will run" in r2.stdout and "schedule remove" in r2.stdout and ("schtasks" not in r2.stdout and "crontab line" not in r2.stdout)
-    # a consent for a different configuration is rejected
-    json.dump({"approved_by": "test", "approved_at": "2026-01-01T00:00:00+00:00", "config_hash": "0000000000000000", "sensitive_acknowledged": False}, open(os.path.join(home, "schedule-consent.json"), "w", encoding="utf-8"))
-    r3 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)
-    stale = r3.returncode == 3 and "changed since consent" in r3.stdout
     # the consent printed by `schedule consent`, written by the operator, is accepted
     c = run([PY, ledger, "schedule", "consent"], env=env)
     rec = json.loads(c.stdout[c.stdout.rfind("{"):c.stdout.rfind("}") + 1])
@@ -230,6 +226,9 @@ def check_persistence_consent():
     json.dump(rec, open(os.path.join(home, "schedule-consent.json"), "w", encoding="utf-8"))
     r4 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)
     accepted = r4.returncode == 0 and "consent: consented" in r4.stdout and ("schtasks" in r4.stdout or "crontab line" in r4.stdout) and "04:30" in r4.stdout
+    # Reuse the accepted consent with a different time and no other configuration changes.
+    r3 = run([PY, ledger, "schedule", "install", "--dry-run", "--time", "05:30"], env=env)
+    stale = r3.returncode == 3 and "changed since consent" in r3.stdout and "05:30" in r3.stdout
     # high-impact schedule (raw-log archive) needs the separate acknowledgement
     run([PY, ledger, "init", "--yes", "--set", "archive.raw_logs=y"], env=env)
     r5 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)
