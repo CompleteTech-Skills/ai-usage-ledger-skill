@@ -102,8 +102,9 @@ Missing prices never discard tokens. Missing totals are labeled component sums;
 malformed totals never reconstruct prompt tokens by subtraction. Reasoning is
 already in output. Provider/model-scoped response IDs (or export UUIDs) deduplicate
 trajectory/export overlap and repeated ingestion; no-ID legacy records have
-explicitly weaker path-scoped guarantees. Generic sniffing excludes both mini
-formats so it cannot bypass consent or duplicate the dedicated parser.
+explicitly weaker path-scoped guarantees. Collection requires the operator's
+explicit approval of `mini_swe_roots`. The generic scanner skips recognised
+trajectory and usage export records. Only the dedicated parser emits their usage.
 
 The mini-SWE-agent guide in the [reference index](../SKILL.md#references) covers the backend/version matrix,
 complete category mappings, partial-data flags, concurrency, failure paths,

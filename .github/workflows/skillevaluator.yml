@@ -30,8 +30,9 @@ jobs:
         run: |
           reports="$RUNNER_TEMP/skill-reports"
           mkdir "$reports"
+          docker image pull "$IMAGE"
           status=0
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker container run --pull=never --rm --user "$(id -u):$(id -g)" \
             --read-only --cap-drop ALL --security-opt no-new-privileges --env HOME=/tmp \
             --tmpfs /tmp:rw,nosuid,noexec,size=1g --env PYTHONSAFEPATH=1 \
             --mount "type=bind,src=$GITHUB_WORKSPACE/ai-usage-ledger,dst=/skills/ai-usage-ledger,readonly" \

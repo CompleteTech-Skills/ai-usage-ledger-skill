@@ -1,38 +1,38 @@
 # Running this skill from different harnesses
 
-The scripts are plain Python 3.8+ with no dependencies, so any agent that can run a shell command can drive them. What differs between harnesses is where the skill lives, how it is invoked, and how the result is delivered.
+Use a reviewed local copy of the complete skill. The core workflow uses the Python standard library and is tested with Python 3.12. Run it only on an explicit request. Review [Before You Start](../SKILL.md#before-you-start) with the operator before onboarding or adding any collection option.
 
 ## Install locations
 
 | Harness | Skill directory | Notes |
 |---|---|---|
-| Claude Code | `~/.claude/skills/ai-usage-ledger/` (user) or `<repo>/.claude/skills/ai-usage-ledger/` (project) | Invoked with `/ai-usage-ledger` or automatically when the description matches. |
-| Codex | `~/.codex/skills/ai-usage-ledger/` | Codex reads `SKILL.md` frontmatter; scripts are run through its shell tool. Use the WSL copy of `~/.codex` if Codex runs inside WSL. |
-| Cursor / Cline / Continue / Windsurf | `~/.cursor/skills/`, `~/.cline/skills/`, `~/.continue/skills/` | Same layout; the agent reads `SKILL.md` as instructions. |
-| Any (Skills CLI) | `npx skills add <path or repo>` | Installs into every harness it detects. |
-| No agent at all | anywhere | `python scripts/run_pipeline.py --manifest manifest.json` |
+| Claude Code | `~/.claude/skills/ai-usage-ledger/` (user) or `<repo>/.claude/skills/ai-usage-ledger/` (project) | Invoke explicitly with `/ai-usage-ledger`. |
+| Codex | `ai-usage-ledger/` inside the selected Codex skills directory | Invoke explicitly with `$ai-usage-ledger`. Use the skills directory of the environment where Codex runs. |
+| Other harnesses | `<configured-skills-directory>/ai-usage-ledger/` | Use the product's local installation procedure for the selected harness and scope. |
+| Standalone | A private local `ai-usage-ledger/` directory | Run `python3 scripts/run_pipeline.py --manifest /path/to/approved/manifest.json` after reviewing all hosts and roots. |
 
-Copy the whole folder (SKILL.md, scripts/, templates/, references/); the scripts locate each other relative to `scripts/`.
+Keep the original directory layout, including `SKILL.md`, scripts, templates, references and assets. Review any existing installation before replacing files. Run `python3 scripts/validate_package.py` from the full checkout to check its structure without opening a personal ledger.
 
 ## Claude Code
 
 - Long scans: run `run_pipeline.py` in the background (`run_in_background`) and poll the `scans/<host>/inventory.<host>.json` file; a scan of a 90 GB Codex tree takes 8 to 10 minutes on NVMe.
-- Publishing: the dashboard (`compiled/agent-ledger.html`) and the study (`reports/<pkg>/report.html`) are self-contained single files that publish directly as Artifacts; give them stable names and republish to the same path to keep the link.
-- Before the first publish, glance at the rendered page once; the JS is syntax-checked with `node --check` on the extracted script if node is available.
+- Keep the dashboard (`compiled/agent-ledger.html`) and study (`reports/<pkg>/report.html`) private. Inspect both locally before handing them to the operator.
 
 ## Codex
 
-- Codex's shell tool runs commands in the workspace; point `--manifest` at a file in the workspace and keep `workdir` there so outputs are visible to the user.
+- Point `--manifest` and `workdir` at private, operator-controlled locations outside tracked source directories.
 - When Codex itself is the tool being measured, its current rollout is still open; the scanner reads it fine but the last few calls will be missing until the session ends.
 - Codex Desktop shows token totals that include replayed history (see pitfalls); do not "correct" the de-duplicated figures to match it.
 
 ## Remote and mixed hosts
 
-- SSH hosts: `kind: ssh` copies the scanner with `scp`, runs it with the remote `python3`, and copies the results back. Only stdlib is needed remotely.
-- WSL: `kind: wsl` runs inside the distro; set `share_fallback` so the pipeline can retry over `\\wsl$` if the WSL service refuses the background call.
-- macOS: run the pipeline on the Mac (`kind: local`) or add it as `kind: ssh` after enabling Remote Login; without SSH it cannot be scanned from another machine.
-- Old profile backups on other drives: `kind: share` with the backup's `.claude` / `.codex` paths.
+- On a named, approved SSH host, `kind: ssh` copies the scanner with `scp`, runs it with the remote `python3`, and copies results back. Only the standard library is needed remotely.
+- With WSL approval, `kind: wsl` runs inside the distro. A reviewed `share_fallback` lets the pipeline retry over `\\wsl$` if necessary. Check the inventory for missing files after fallback.
+- On macOS, run the pipeline locally with `kind: local` or use an existing authorised SSH connection. Leave unavailable hosts out of scope.
+- For a separately approved backup, use `kind: share` and list only the authorised tool roots.
 
 ## Delivering the result
 
-Always hand over three things: the dated package zip (report, ledger.json, pricing, accounts, checksums), the dashboard HTML, and the event-level `all_events.csv`. State the snapshot date, the price date, which hosts were excluded and why, and which attribution rules are below high confidence.
+Give the operator private paths to the requested outputs, such as the dated study package, dashboard and event-level `all_events.csv`. State the snapshot date, price date, excluded hosts and reasons, and attribution rules below high confidence. The package omits the account registry unless explicitly requested.
+
+Only share on explicit approval. First prepare an anonymised copy, run `python3 scripts/ledger.py publish-check <directory>` and inspect the copy for residual names, accounts, paths and branding. Stop on findings or unscannable content. A successful check does not authorise publication.
