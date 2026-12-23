@@ -43,7 +43,7 @@ _BROAD_MATCH = 0.10
 
 def _read_thread_counters(path):
     """Read the two known Codex source schemas and older counters without source data."""
-    uri = Path(path).absolute().as_uri() + "?mode=ro"
+    uri = Path(safety.checked_usage_source(path)).as_uri() + "?mode=ro"
     with closing(sqlite3.connect(uri, uri=True)) as db:
         columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
         if "thread_source" in columns:

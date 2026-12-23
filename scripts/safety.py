@@ -9,7 +9,7 @@ than become a command or markup. This module is the single place that enforces i
   check_path(value, what)          no NUL, newline or other control characters in a path or argument
   validate_ssh_host(host)          ssh target, remote_tmp and python interpreter grammar for SSH hosts
   validate_wsl_host(host)          distro name and python interpreter grammar for WSL hosts
-  warn_if_writable(path)           POSIX: warn when a config file is group- or world-writable
+  warn_if_writable(path)           POSIX: warn when a config file grants write access beyond its owner
   sanitize_branding(b, base_dir)   escaped text, validated colours/tokens/fonts, local-only logo, opt-in extra CSS
   CSP_META                         a restrictive Content-Security-Policy for every generated HTML page
   private_dir(path) / write_private(path, text) / private_file(path) / private_open(path) / private_copy(src, dst)
@@ -114,7 +114,8 @@ def warn_if_writable(path, log=None):
     except OSError:
         return False
     if mode & (stat.S_IWGRP | stat.S_IWOTH):
-        msg = "warning: %s is group- or world-writable; anyone who can edit it controls what this skill runs" % path
+        msg = ("warning: %s is writable by its group or other users (mode %04o). "
+               "Anyone who can edit it controls what this skill runs." % (path, stat.S_IMODE(mode)))
         (log or (lambda m: sys.stderr.write(m + "\n")))(msg)
         return True
     return False
@@ -196,7 +197,9 @@ def refuse_if_shared(path, what="configuration"):
     except OSError:
         return
     if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and not os.environ.get(ALLOW_SHARED_ENV):
-        raise UnsafeValue("%s %s is group- or world-writable; fix it with chmod 600 (or set %s=1 to override)" % (what, path, ALLOW_SHARED_ENV))
+        raise UnsafeValue("%s %s is writable by its group or other users (mode %04o). "
+                          "Restrict access with chmod 600 (or set %s=1 to override)"
+                          % (what, path, stat.S_IMODE(st.st_mode), ALLOW_SHARED_ENV))
     if hasattr(os, "geteuid") and st.st_uid not in (os.geteuid(), 0) and not os.environ.get(ALLOW_SHARED_ENV):
         raise UnsafeValue("%s %s is owned by another user (set %s=1 to override)" % (what, path, ALLOW_SHARED_ENV))
 
@@ -335,8 +338,17 @@ def private_account_name(path):
     return os.fspath(path).casefold().endswith(".json") and is_credential_file(path)
 
 
+def has_file_alias(path):
+    """A hard link has no canonical name, so checking the basename cannot exclude a login file."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_nlink > 1
+
+
 def private_account_path(path):
-    return private_account_name(path) or private_account_name(os.path.realpath(path))
+    return private_account_name(path) or private_account_name(os.path.realpath(path)) or has_file_alias(path)
 
 
 def check_account_map(path):
@@ -356,7 +368,7 @@ def checked_usage_source(path, *, remote=False):
         resolved = path
     else:
         resolved = os.path.realpath(path)
-    if is_credential_file(path) or is_credential_file(resolved):
+    if is_credential_file(path) or is_credential_file(resolved) or (not remote and has_file_alias(resolved)):
         raise UnsafeValue("refusing to stage a credential-like usage source")
     return resolved
 

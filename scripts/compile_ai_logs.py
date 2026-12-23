@@ -31,6 +31,7 @@ import goose_usage  # noqa: E402
 from safety import (  # noqa: E402
     check_account_map,
     check_generic_root,
+    has_file_alias,
     is_credential_file,
     private_dir as _private_dir,
     private_open as _private_open,
@@ -112,7 +113,7 @@ def event(tool, host, ts, session, model, **kw):
 
 
 def private_source(path):
-    return is_credential_file(path) or is_credential_file(os.path.realpath(path))
+    return is_credential_file(path) or is_credential_file(os.path.realpath(path)) or has_file_alias(path)
 
 
 def _matching_files(root, pattern):

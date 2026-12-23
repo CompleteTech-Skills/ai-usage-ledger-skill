@@ -185,13 +185,13 @@ def build_where(a, table="events"):
         w.append("%s <= ?" % date_col)
         args.append(a.until)
     for col in ("tool", "host", "session"):
-        v = getattr(a, col, None)
+        v = vars(a).get(col)
         if v:
             w.append("%s = ?" % col)
             args.append(v)
     if table == "events":
         for col in ("model", "kind", "plan"):
-            v = getattr(a, col, None)
+            v = vars(a).get(col)
             if v:
                 w.append("%s = ?" % col)
                 args.append(v)

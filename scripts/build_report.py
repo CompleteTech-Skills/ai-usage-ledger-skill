@@ -433,7 +433,7 @@ def main():
     for spec in a.stats_cache:
         host, path = spec.split("=", 1)
         try:
-            stats_caches[host] = load_json(path)
+            stats_caches[host] = load_json(safety.checked_usage_source(path))
         except Exception as ex:
             stats_caches[host] = {"error": str(ex)}
 

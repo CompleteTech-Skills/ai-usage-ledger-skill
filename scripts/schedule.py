@@ -219,7 +219,7 @@ def check_consent(home, mat):
     is high-impact, only if that was acknowledged separately."""
     p = consent_path(home)
     if not os.path.isfile(p):
-        return False, "no consent recorded (%s)" % p
+        return False, "explicit operator approval is required for this schedule (missing %s)" % p
     try:
         with open(p, encoding="utf-8") as fh:
             rec = json.load(fh)

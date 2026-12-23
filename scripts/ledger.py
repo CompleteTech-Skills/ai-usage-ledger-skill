@@ -42,7 +42,7 @@ import detect_hosts  # noqa: E402
 import ledger_archive  # noqa: E402
 import ledger_store  # noqa: E402
 import schedule  # noqa: E402
-from safety import check_account_map, private_account_name, private_account_path  # noqa: E402
+from safety import check_account_map, check_path, clean_for_terminal, private_account_name, private_account_path  # noqa: E402
 
 CONFIG_VERSION = 3  # 2: detect.wsl defaults off (implicit True withdrawn unless detect.explicit); 3: manifest/consent reconciled with detect.wsl
 SALT_BYTES = 16
@@ -136,11 +136,18 @@ def local_tz_name():
     return "UTC"
 
 
-def run(cmd, **kw):
-    sys.stderr.write("$ %s\n" % " ".join(cmd))
-    r = subprocess.run(cmd, **kw)
+def run(cmd):
+    """Only launch this checkout's reporting and pipeline scripts with the current interpreter."""
+    if not isinstance(cmd, list) or len(cmd) < 2 or cmd[0] != sys.executable or cmd[1] not in (
+        os.path.join(HERE, "run_pipeline.py"), os.path.join(HERE, "compile_ai_logs.py")
+    ):
+        raise SystemExit("unexpected ledger command")
+    argv = [check_path(arg, "argument") for arg in cmd]
+    display = clean_for_terminal(" ".join(argv))
+    sys.stderr.write("$ %s\n" % display)
+    r = subprocess.run(argv)
     if r.returncode != 0:
-        raise SystemExit("command failed (%d): %s" % (r.returncode, " ".join(cmd)))
+        raise SystemExit("command failed (%d): %s" % (r.returncode, display))
 
 
 # ----------------------------------------------------------------------------
@@ -499,7 +506,7 @@ def do_run(args):
         # a scheduled run may only do what was consented to: no host re-detection, no one-shot options, and the
         # complete manifest, the flags actually passed and the schedule must still hash to the consented configuration
         args.no_detect = True
-        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan") if getattr(args, n, None)]
+        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan") if vars(args).get(n)]
         if one_shot:
             raise SystemExit("scheduled run refused: one-shot options are not allowed under --scheduled (%s)" % ", ".join("--" + n.replace("_", "-") for n in one_shot))
         sch = cfg.get("schedule") or {}
@@ -752,10 +759,11 @@ def do_archive(args):
     if cfg is None:
         raise SystemExit("not initialised; run init first")
     arc = cfg.get("archive") or {}
-    cmd = [sys.executable, os.path.join(HERE, "ledger_archive.py"), "--archive", arc.get("path") or os.path.join(home_dir(), "archive")]
+    root = check_path(arc.get("path") or os.path.join(home_dir(), "archive"), "archive directory")
+    options = ["--archive", root]
     if not arc.get("compress", True):
-        cmd.append("--no-compress")
-    return subprocess.run(cmd + args.rest).returncode
+        options.append("--no-compress")
+    return subprocess.run([sys.executable, os.path.join(HERE, "ledger_archive.py"), *options, *args.rest]).returncode
 
 
 def do_query(args):

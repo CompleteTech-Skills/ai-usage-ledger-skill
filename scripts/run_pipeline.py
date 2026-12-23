@@ -69,12 +69,19 @@ def _captured_tail(r, limit=600):
     return ""
 
 
-def run(cmd, check=True, **kw):
+def run(cmd, check=True, *, capture_output=False, text=False, env=None):
     """Argument lists only; a shell is never involved on the local side."""
-    if isinstance(cmd, str):
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(arg, str) and "\0" not in arg for arg in cmd):
         raise SystemExit("internal error: commands must be argument lists")
-    log("$ " + " ".join(shlex.quote(c) for c in cmd))
-    r = subprocess.run(cmd, **kw)
+    program = safety.check_path(cmd[0], "program")
+    # Keep the operator's --python interpreter choice. Only bundled scripts
+    # can be launched through an interpreter other than our own.
+    if program not in ("ssh", "scp", "wsl.exe", sys.executable):
+        scripts = ("compile_ai_logs.py", "analyze_events.py", "build_report.py", "build_dashboard.py")
+        if len(cmd) < 2 or cmd[1] not in {os.path.join(HERE, script) for script in scripts}:
+            raise safety.UnsafeValue("unexpected pipeline command")
+    log("$ " + shlex.join(cmd))
+    r = subprocess.run([program, *cmd[1:]], capture_output=capture_output, text=text, env=env)
     if check and r.returncode != 0:
         tail = _captured_tail(r)
         raise SystemExit("command failed (%d): %s%s" % (r.returncode, safety.clean_for_terminal(" ".join(shlex.quote(c) for c in cmd), limit=1000), ("\n" + tail) if tail else ""))
@@ -159,12 +166,22 @@ def host_directory(scans_dir, name):
     return out_dir
 
 
+def counter_failure(out_dir, filename, key, name, message):
+    if os.path.lexists(os.path.join(out_dir, filename)):
+        raise safety.UnsafeValue("Cannot refresh %s on %s. Refusing to reuse an old or partial counter." % (key, name))
+    log("could not stage %s for %s: %s" % (key, name, message))
+
+
 def scan_host(host, scans_dir, python="python", capture_prompts=False):
     kind = host.get("kind", "local")
     name = host["name"]
     counters = list(counter_sources(host))
     staged = {}
     out_dir = host_directory(scans_dir, name)
+    for _, _, filename in counters:
+        target_path = os.path.join(out_dir, filename)
+        if os.path.islink(target_path) or safety.has_file_alias(target_path):
+            raise safety.UnsafeValue("Refusing to write a counter through a link")
     safety.private_dir(out_dir)  # scan artifacts carry prompts, project paths and session ids
     if kind == "local" or kind == "share":
         run([safety.validate_local_python(host, python), SCANNER] + scan_args(host, capture_prompts) + ["--out-dir", out_dir])
@@ -239,7 +256,7 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
                 cmd = shlex.join([remote_python, "-I", "-c", copy, remote_tmp, src, remote_tmp + "/out/" + filename])
                 result = run(["ssh", "-o", "BatchMode=yes", "--", target, cmd], check=False, capture_output=True)
                 if result.returncode:
-                    log("could not stage %s for %s: %s" % (key, name, _captured_tail(result)))
+                    counter_failure(out_dir, filename, key, name, _captured_tail(result))
                 else:
                     staged[key] = os.path.join(out_dir, filename)
             run(["scp", "-q", "--", "%s:%s" % (target, shlex.quote(remote_tmp + "/out") + "/*"), out_dir])
@@ -255,7 +272,7 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
             safety.private_copy(src, dst)
             staged[key] = dst
         except Exception as ex:
-            log("could not stage %s for %s: %s" % (key, name, ex))
+            counter_failure(out_dir, dst_name, key, name, ex)
     return staged
 
 
@@ -295,7 +312,7 @@ def main():
     accounts = safety.check_account_map(rel(M.get("accounts")))
     include_accounts = bool(accounts and os.path.isfile(accounts) and M.get("package_accounts") is True)
     package_map = os.path.join(pkg, "accounts.json")
-    if "build" in steps and os.path.lexists(package_map) and (not include_accounts or os.path.islink(package_map)):
+    if "build" in steps and os.path.lexists(package_map) and (not include_accounts or os.path.islink(package_map) or safety.has_file_alias(package_map)):
         raise safety.UnsafeValue("The output package already contains an account map. Choose a new package prefix before building.")
     config = rel(M.get("report_config"))
     for p in (pricing, accounts, config):
@@ -337,7 +354,7 @@ def main():
         cmd = [a.python, os.path.join(HERE, "analyze_events.py"), "--compiled", compiled, "--tz", tz, "--pricing", pricing]
         for h in M["hosts"]:
             p = os.path.join(scans, h["name"], "state_5.sqlite")
-            if os.path.isfile(p):
+            if h.get("codex_sqlite") and os.path.isfile(p):
                 cmd += ["--sqlite", "%s=%s" % (h["name"], p)]
         run(cmd)
 
@@ -353,7 +370,7 @@ def main():
             cmd.append("--package-paths")
         for h in M["hosts"]:
             p = os.path.join(scans, h["name"], "stats-cache.json")
-            if os.path.isfile(p):
+            if h.get("claude_stats_cache") and os.path.isfile(p):
                 cmd += ["--stats-cache", "%s=%s" % (h["name"], p)]
         run(cmd)
         if include_accounts:  # off by default: it names people and organisations

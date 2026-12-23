@@ -133,6 +133,7 @@ class AccountClaims(unittest.TestCase):
         self.assertIn("retired", self.stderr.getvalue())
 
     def test_consumer_files_and_claims_are_not_account_maps(self):
+        import analyze_events
         import compile_ai_logs
         import ledger_query
         import safety
@@ -143,9 +144,14 @@ class AccountClaims(unittest.TestCase):
             alias = login.with_name("registry.json")
             alias.symlink_to(login)
             inputs.append(alias)
+            other = login.with_name("counter.sqlite")
+            os.link(login, other)
+            inputs.append(other)
         with patch("builtins.open", side_effect=AssertionError):
             for source in inputs:
                 self.assertTrue(compile_ai_logs.private_source(source))
+                with self.assertRaises(safety.UnsafeValue):
+                    analyze_events._read_thread_counters(source)
                 with self.assertRaises(safety.UnsafeValue):
                     compile_ai_logs.load_accounts(source)
                 with self.assertRaises(safety.UnsafeValue):
@@ -176,3 +182,44 @@ class AccountClaims(unittest.TestCase):
         with patch.object(run_pipeline, "run", side_effect=AssertionError):
             with self.assertRaises(safety.UnsafeValue):
                 run_pipeline.scan_host({"name": "../outside"}, self.path.parent)
+
+    def test_stale_counter_is_never_used_after_failed_refresh(self):
+        import run_pipeline
+        import safety
+        scans = self.path.parent / "scans"
+        work = scans / "synthetic"
+        work.mkdir(parents=True)
+        counter = work / "stats-cache.json"
+        counter.write_text("{}", encoding="utf-8")
+        host = {"name": "synthetic", "claude_stats_cache": str(self.path.parent / "missing.json")}
+        with patch.object(run_pipeline, "run"), self.assertRaisesRegex(safety.UnsafeValue, "refresh"):
+            run_pipeline.scan_host(host, scans)
+        self.assertEqual(counter.read_text(encoding="utf-8"), "{}")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file links")
+    def test_counter_destination_cannot_replace_a_linked_file(self):
+        import run_pipeline
+        import safety
+        scans = self.path.parent / "scans"
+        work = scans / "synthetic"
+        work.mkdir(parents=True)
+        counter = work / "stats-cache.json"
+        original = self.path.read_bytes()
+        host = {"name": "synthetic", "claude_stats_cache": str(self.path.parent / "usage.json")}
+        for link in (os.link, os.symlink):
+            link(self.path, counter)
+            with patch.object(run_pipeline, "run", side_effect=AssertionError), self.assertRaises(safety.UnsafeValue):
+                run_pipeline.scan_host(host, scans)
+            counter.unlink()
+            self.assertEqual(self.path.read_bytes(), original)
+
+    def test_command_boundaries_reject_unexpected_programs(self):
+        import run_pipeline
+        with patch("subprocess.run", side_effect=AssertionError):
+            for launch in (ledger.run, run_pipeline.run):
+                with self.assertRaises(SystemExit):
+                    launch(["other", "--help"])
+                with self.assertRaises(SystemExit):
+                    launch("other --help")
+                with self.assertRaises(TypeError):
+                    launch([sys.executable, "--help"], shell=True)
