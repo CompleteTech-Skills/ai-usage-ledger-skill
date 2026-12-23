@@ -6,13 +6,14 @@ import gzip
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from fixture_env import fixture_env
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -350,7 +351,7 @@ class LifetimeTests(unittest.TestCase):
                                "--until", DAY3, "--out", str(report_dir), "--lifetime", str(counters)]
                     for value in values:
                         command += ["--prior-install", value]
-                    result = subprocess.run(command, env={**os.environ, "AI_USAGE_LEDGER_HOME": str(self.root)},
+                    result = subprocess.run(command, env=fixture_env(self.root),
                                             capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     data = json.loads((report_dir / "report-data.json").read_text(encoding="utf-8"))

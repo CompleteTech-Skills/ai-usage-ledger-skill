@@ -25,10 +25,10 @@ index a726d0e..af7b5e1 100644
 +[CompleteTech usage ledger integration](docs/usage-ledger.md) exports metadata-only model usage with opt-in collection and supports separately consented reports through the existing MCP client.
 diff --git a/docs/usage-ledger.md b/docs/usage-ledger.md
 new file mode 100644
-index 0000000..81d446a
+index 0000000..8015435
 --- /dev/null
 +++ b/docs/usage-ledger.md
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,66 @@
 +# Opt-in CompleteTech usage ledger
 +
 +Muse can export metadata-only usage through the public OpenAI-compatible provider
@@ -92,8 +92,9 @@ index 0000000..81d446a
 +
 +Disable with `usageLedger.enabled: false` or `MU_USAGE_LEDGER_DISABLED=true`.
 +Remove the ledger MCP server entry and revoke reporting/import consent separately.
-+Existing evidence and keys are not automatically deleted. This integration
-+creates no schedule, background daemon or external data collector.
++Disabling collection leaves existing evidence and keys intact. Removing either
++requires separate operator approval. This integration creates no schedule,
++background daemon or external data collector.
 diff --git a/package.json b/package.json
 index 27642be..cd4ee2d 100644
 --- a/package.json

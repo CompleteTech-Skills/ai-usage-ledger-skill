@@ -1,17 +1,14 @@
 """Synthetic regressions for standard API estimates and pricing provenance."""
 
 import copy
-import importlib.util
 import json
+import sys
 import unittest
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("pricing_compiler", ROOT / "scripts/compile_ai_logs.py")
-assert SPEC and SPEC.loader
-compiler = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(compiler)
+sys.path.insert(0, str(ROOT / "scripts"))
+import compile_ai_logs as compiler  # noqa: E402
 
 
 class PricingTests(unittest.TestCase):

@@ -1,16 +1,14 @@
 """Synthetic package regressions; no specialist code or personal data is used."""
-import importlib.util
 import json
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 
-SPEC = importlib.util.spec_from_file_location("package", Path(__file__).resolve().parents[1] / "scripts/validate_package.py")
-assert SPEC and SPEC.loader
-package = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(package)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import validate_package as package  # noqa: E402
 
 
 def png_fixture():

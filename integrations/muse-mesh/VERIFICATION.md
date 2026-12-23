@@ -7,9 +7,9 @@ This is a fixture-based integration, not a live-provider or invoice audit. See
 
 - Muse base: `e537b757c112557f5256b3397523a6772d768697`.
 - Muse base tree: `e9a78e9c985b1e8d846102da5519d3e20f59a57c`.
-- Resulting Muse tree: `cbd96fcf27c43b76974cd90b5b569f180688c772`.
+- Resulting Muse tree: `e106e8eaef80912bde057c52bd808db915ecc41d`.
 - [Apply-ready patch](mu.patch.txt) SHA-256:
-  `966a94c028a72c33545831847663d8487400d91c6b382a4ec77646b03490abd8`.
+  `fdfeba5724780937bbe1a38306027a7154b7e4ca5828117e0cc21efb7f284d8d`.
 
 To reproduce the tree hash, start with a clean checkout of the base commit,
 run `git apply --index /path/to/mu.patch.txt`, then run `git write-tree`.

@@ -250,7 +250,8 @@ def check_persistence_consent(home):
     ledger = os.path.join(SCRIPTS, "ledger.py")
     r1 = run([PY, ledger, "init", "--yes", "--set", "detect.wsl=n", "--set", "detect.all_profiles=n", "--set", "schedule.frequency=daily", "--set", "schedule.time=04:30", "--set", "schedule.install=y"], env=env)
     onboarding_safe = r1.returncode == 0 and "Nothing was registered" in r1.stdout and "ignored" in r1.stderr and not os.path.exists(os.path.join(home, "schedule-consent.json")) and not os.path.exists(os.path.join(home, "run-ledger.cmd")) and not os.path.exists(os.path.join(home, "run-ledger.sh"))
-    r2 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)  # no terminal, no consent
+    # The preview must refuse registration until the operator confirms.
+    r2 = run([PY, ledger, "schedule", "install", "--dry-run"], env=env)
     refused = r2.returncode == 3 and "Not installed" in r2.stdout and "The scheduled entry will run" in r2.stdout and "schedule remove" in r2.stdout and ("schtasks" not in r2.stdout and "crontab line" not in r2.stdout)
     # the consent printed by `schedule consent`, written by the operator, is accepted
     c = run([PY, ledger, "schedule", "consent"], env=env)
@@ -817,15 +818,19 @@ def check_private_run_files(home):
     try:
         env = fixture_env(home)
         ledger = os.path.join(SCRIPTS, "ledger.py")
-        run([PY, ledger, "init", "--yes", "--set", "detect.wsl=n", "--set", "detect.all_profiles=n", "--set", "workdir=" + os.path.join(home, "work")], env=env)
-        cfg = json.load(open(os.path.join(home, "config.json"), encoding="utf-8"))
-        m = json.load(open(cfg["manifest_path"], encoding="utf-8"))
+        workdir = os.path.join(home, "work")
+        manifest = os.path.join(home, "manifest.json")
+        accounts = os.path.join(home, "accounts.json")
+        run([PY, ledger, "init", "--yes", "--set", "detect.wsl=n", "--set", "detect.all_profiles=n", "--set", "workdir=" + workdir], env=env)
+        with open(manifest, encoding="utf-8") as fh:
+            m = json.load(fh)
         m["hosts"] = [{"name": "fixture", "kind": "local", "claude_roots": [os.path.join(FX, "claude")], "codex_roots": [os.path.join(FX, "codex")], "aider_roots": [os.path.join(FX, "aider")]}]
-        json.dump(m, open(cfg["manifest_path"], "w", encoding="utf-8"), indent=2)
-        shutil.copy(os.path.join(ROOT, "examples", "accounts.fixtures.json"), cfg["accounts_path"])
+        with open(manifest, "w", encoding="utf-8") as fh:
+            json.dump(m, fh, indent=2)
+        shutil.copyfile(os.path.join(ROOT, "examples", "accounts.fixtures.json"), accounts)
         r1 = run([PY, ledger, "run", "--no-detect", "--skip-tools", "aider"], env=env)
         r2 = run([PY, ledger, "run", "--no-detect", "--no-scan", "--anonymize"], env=env)
-        anon = os.path.join(cfg["workdir"], "anonymized")
+        anon = os.path.join(workdir, "anonymized")
         files = {"manifest.run": os.path.join(home, "manifest.run.json"), "anon-accounts": os.path.join(anon, "accounts.json"), "anon-pricing": os.path.join(anon, "pricing.json"),
                  "anon-report_config": os.path.join(anon, "report_config.json"), "anon-manifest": os.path.join(anon, "manifest.json"),
                  "anon-events": os.path.join(anon, "store-export", "events.anon.jsonl"), "anon-sessions": os.path.join(anon, "store-export", "sessions.anon.jsonl")}

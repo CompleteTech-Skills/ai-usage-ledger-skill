@@ -1,23 +1,19 @@
 """Synthetic regressions for preserving native parser usage and cost evidence."""
 
 import contextlib
-import importlib.util
 import io
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("evidence_compiler", ROOT / "scripts/compile_ai_logs.py")
-assert SPEC and SPEC.loader
-compiler = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(compiler)
-
-import ledger_store  # noqa: E402 -- compiler makes its sibling modules importable
+sys.path.insert(0, str(ROOT / "scripts"))
+import compile_ai_logs as compiler  # noqa: E402
+import ledger_store  # noqa: E402
 
 
 class ParserEvidenceTests(unittest.TestCase):
