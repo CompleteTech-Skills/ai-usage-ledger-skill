@@ -1,6 +1,6 @@
 # Plandex: experimental, scoped self-hosted usage exports
 
-**Status: opt-in integration for a pinned, patched self-hosted server.** The collector reads `plandex-usage/1` from the [bundled producer patch](../integrations/plandex/README.md). A stock 2.2.1 installation does not produce this export. The companion patch builds against the complete pinned source and its native model-client test generates exports consumed by all three ledger backends in CI. It is maintained here, not merged or released by upstream. The old fixture label `2.2.1+usage-export.1` remains a synthetic test label. Hosted Plandex collection is not supported.
+**Status: opt-in integration for a pinned, patched self-hosted server.** The collector reads `plandex-usage/1` from the bundled producer patch. The [reference index](../SKILL.md#references) links to its build and installation instructions. A stock 2.2.1 installation does not produce this export. The companion patch builds against the complete pinned source and its native model-client test generates exports consumed by all three ledger backends in CI. It is maintained here, not merged or released by upstream. The old fixture label `2.2.1+usage-export.1` remains a synthetic test label. Hosted Plandex collection is not supported.
 
 ## Verified baseline and why no PostgreSQL reader
 

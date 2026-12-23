@@ -112,7 +112,7 @@ of truth, and legacy `logged_cost_usd` query totals do not measure OpenHands spe
 
 ## Import approved files into the existing ledger
 
-Follow normal [onboarding and consent boundaries](../ONBOARDING.md) first. The
+Review the [onboarding disclosure](../SKILL.md#before-you-start) with the operator first. The
 import command does not initialize the ledger, discover home directories, enable
 SDK logging or start an agent. Supply the actual conversation ID and a stable
 execution-host label. The new output directory's parent must exist.
@@ -252,7 +252,7 @@ python scripts/validate_quality.py
 ```
 
 The standard-library OpenHands workflow runs on Python 3.12 and 3.13. A separate
-[installed-SDK contract](../tests/sdk_contracts/README.md) executes the pinned real
+installed-SDK contract, documented in the [reference index](../SKILL.md#references), executes the pinned real
 SDK, telemetry, serialization, stream assembly, conversation run/switch/resume,
 and existing SQLite/JSON/CSV storage, queries, pricing and reporting. Its synthetic
 responses avoid paid calls; network guards are active during test execution.

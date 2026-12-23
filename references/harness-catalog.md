@@ -4,9 +4,11 @@ Where AI coding agents, IDE assistants, gateways and inference runtimes keep usa
 
 Legend for the **Scanner** column: `built-in` = `compile_ai_logs.py` has a dedicated parser; `generic` = readable with `--generic-root` (usage-object sniffing, see log-formats.md); `session-level` = only per-session totals exist; `none` = no local token data (counts of chats only); `export` = usage must be exported from the vendor.
 
-Generic sniffer boundary: `--generic-root <tool>=<dir>` reads every `.json` / `.jsonl` below `<dir>`, so `<dir>` must be the tool's own directory (`~/.config/manicode`, `~/.factory/sessions`, `~/.lmstudio/conversations`); a home directory, a drive root or a broad container such as `~`, `AppData`, `.config`, `.local/share` or `Documents` is refused by `safety.check_generic_root` before anything is opened. Files that look like credentials (`auth.json`, `*credential*`, `*token*`, `*secret*`, `*.pem`, `*.key`, `.env*`, anything under `.ssh`, `.aws` ...) are never opened; the inventory row for a sniffed root records how many were skipped (`credential_files_skipped`) and carries the note "generic usage sniffer; N credential-like files skipped; verify on a sample".
+Use `--generic-root <tool>=<dir>` only for an approved tool directory such as `~/.config/manicode` or `~/.factory/sessions`. The scanner examines JSON and JSONL files under that directory. It refuses home directories, drives and broad containers such as `AppData`, `.config` and `Documents`. It skips credential-like files and records their count as `credential_files_skipped`. Review the inventory and verify usage on an authorised sample.
 
-`~` is each user profile on each host (`C:\Users\<u>`, `/home/<u>`, `/Users/<u>`, WSL homes, old-profile backups). `$APPDATA` = `%APPDATA%` on Windows, `~/.config` on Linux, `~/Library/Application Support` on macOS.
+Here `~` represents the approved profile on each host (`%USERPROFILE%` on Windows or `$HOME` on a POSIX system). It may also represent a separately approved WSL or backup profile. `$APPDATA` means `%APPDATA%` on Windows, `~/.config` on Linux or `~/Library/Application Support` on macOS.
+
+The [reference index](../SKILL.md#references) links directly to the format guide, discovery procedure and dedicated mini-SWE-agent, Goose and Plandex guides. Check the relevant version, consent and coverage limits before collecting usage.
 
 ## Terminal coding agents
 
@@ -25,8 +27,8 @@ Generic sniffer boundary: `--generic-root <tool>=<dir>` reads every `.json` / `.
 | Codebuff | `${CODEBUFF_DATA_DIR:-~/.config/manicode}/projects/<project>/chats/<chat>/chat-messages.json` | JSON | assistant `metadata.usage` / `metadata.codebuff.usage` (input, output, cache read/create), credits | generic |
 | Factory Droid | `${DROID_SESSIONS_DIR:-~/.factory/sessions}` and `<project>/.factory/sessions/` | JSON/JSONL sessions | usage per message (verify) | generic |
 | Amp (Sourcegraph) | `${AMP_DATA_DIR:-~/.local/share/amp}`; threads also sync to ampcode.com | JSON threads | usage per message (verify) | generic |
-| mini-SWE-agent | Explicit `agent.output_path` (`*.traj.json`); default `last_mini_run.traj.json` in platformdirs config; optional private `*.usage.json` export | Per-response usage, including persisted FormatError evidence; pre-cost exporter for otherwise lost usage | Chat/Responses input/output, cache read/write, reasoning; separate source costs | built-in, explicit `mini_swe_roots` consent; [configuration and limits](mini-swe-agent.md) |
-| Goose | Native `sessions/sessions.db`; Linux/macOS XDG, Windows roaming `Block/goose/data`, `GOOSE_PATH_ROOT` override | SQLite schema 17 (audited 1.54.0 source); legacy JSONL headers | Native usage rows: per-record model, inclusive input/output and cache subsets; qualified cost evidence; provider inference or unknown | dedicated `goose_roots`; stable IDs; counters/exports never additional billable events; [support and gaps](goose.md) |
+| mini-SWE-agent | Explicit `agent.output_path` (`*.traj.json`); default `last_mini_run.traj.json` in platformdirs config; optional private `*.usage.json` export | Per-response usage, including persisted FormatError evidence; pre-cost exporter for otherwise lost usage | Chat/Responses input/output, cache read/write, reasoning; separate source costs | built-in, explicit `mini_swe_roots` consent |
+| Goose | Native `sessions/sessions.db`; Linux/macOS XDG, Windows roaming `Block/goose/data`, `GOOSE_PATH_ROOT` override | SQLite schema 17 (audited 1.54.0 source); legacy JSONL headers | Native usage rows: per-record model, inclusive input/output and cache subsets; qualified cost evidence; provider inference or unknown | dedicated `goose_roots`; stable IDs; counters/exports never additional billable events |
 | Crush (Charm) | `~/.local/share/crush` (`%LOCALAPPDATA%\crush`) SQLite; `crush stats` builds its own HTML | SQLite `sessions`, `messages` | prompt/completion tokens and cost per message (columns verify) | session-level (query) |
 | Qwen Code | `${QWEN_DATA_DIR:-~/.qwen}/history/<project_hash>/` | Gemini-CLI-derived JSON | as Gemini CLI (verify) | generic |
 | Grok Build CLI | `${GROK_HOME:-~/.grok}/grok.db` | SQLite sessions/transcripts | usage columns (verify) | session-level (query) |
@@ -34,7 +36,7 @@ Generic sniffer boundary: `--generic-root <tool>=<dir>` reads every `.json` / `.
 | Kilo CLI | `${KILO_DATA_DIR:-~/.local/share/kilo}` | opencode-derived | as opencode (verify) | generic |
 | ZCode | `${ZCODE_HOME:-~/.zcode}` | verify | verify | generic |
 | OpenClaw gateways | `<config>/agents/<agent>/sessions/*.jsonl`; `${OPENCLAW_DIR:-~/.openclaw}` | JSONL | `message.usage.{input,output,cacheRead,cacheWrite,cost.total}`; checkpoint files replay | built-in |
-| Plandex | explicitly approved local self-hosted export files; no stock PostgreSQL/client-state backfill | `plandex-usage/1` attempt records; requires the bundled pinned server patch | nullable input/output/cache/reasoning and native cost evidence; unverified gateway usage is coverage-only | experimental `collect_plandex.py`; [scope, source format and version limits](plandex-self-hosted.md) |
+| Plandex | explicitly approved local self-hosted export files; no stock PostgreSQL/client-state backfill | `plandex-usage/1` attempt records; requires the bundled pinned server patch | nullable input/output/cache/reasoning and native cost evidence; unverified gateway usage is coverage-only | experimental `collect_plandex.py` |
 | Jules CLI / Devin CLI | cloud agents; Devin desktop keeps `~/.config/Devin/User/acp-events/` (`~/Library/Application Support/Devin/...`) | ACP event JSON | verify | generic |
 | Warp agent mode | local conversation store (path undocumented; cloud sync optional) | – | none published | none |
 
@@ -63,7 +65,7 @@ Generic sniffer boundary: `--generic-root <tool>=<dir>` reads every `.json` / `.
 
 | Tool | Where | Records | Token fields | Scanner |
 |---|---|---|---|---|
-| LiteLLM proxy | its Postgres/SQLite: `LiteLLM_SpendLogs` | rows | `request_id`, `model`, `prompt_tokens`, `completion_tokens`, `spend`, `startTime`, `user`/`team`, `session_id` | query (documented in discovery.md) |
+| LiteLLM proxy | its Postgres/SQLite: `LiteLLM_SpendLogs` | rows | `request_id`, `model`, `prompt_tokens`, `completion_tokens`, `spend`, `startTime`, `user`/`team`, `session_id` | query (requires separately approved database access) |
 | OpenRouter | account Activity page / `GET /api/v1/generation` | CSV / API | tokens and cost per request | export |
 | Vercel AI Gateway | dashboard | – | tokens/cost | export |
 | Ollama | `server.log` (Linux `journalctl -u ollama`, macOS `~/.ollama/logs/server.log`, Windows `%LOCALAPPDATA%\Ollama\server.log`) | text log | GIN access lines only by default; `prompt_eval_count`/`eval_count` appear only with `OLLAMA_DEBUG_LOG_REQUESTS` or in API responses | none (client logs carry the counts) |

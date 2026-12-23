@@ -37,7 +37,7 @@ The first command should print `ALL OK`. The manifest uses synthetic local roots
 
 Before `ledger.py init`, relay the complete **Before You Start** table in [SKILL.md](SKILL.md). Confirm what will be read, retained, where it will be stored and which optional capabilities are approved. Then follow its existing `init` / `run` / `status` workflow. Review detected roots and account-attribution rules before trusting the first report. The initial scope is the operator's own profile; other profiles/drives, WSL and named SSH hosts require their corresponding opt-ins and authorization.
 
-Prompt text, credential-file identity claims, identifiable accounts and raw-log archiving default off. Do not enable them merely because the library is installed. Scheduling is a separate `schedule install` operation requiring operator confirmation; choosing preferences or running package validation does not install a task.
+Prompt capture, account label imports, identifiable accounts and raw-log archiving default off. Use the host placeholders or supply [reviewed labels](references/discovery.md) in a private file. Provider login files are never an account source. Do not enable them merely because the library is installed. Scheduling is a separate `schedule install` operation requiring operator confirmation; choosing preferences or running package validation does not install a task.
 
 The [full-conversation export](references/conversation-export.md) is a separate explicit operation over selected transcript files. It reads message and tool content only when requested for those files; it does not enable prompt capture, raw-log archiving or schedules. Do not run it on personal transcripts as an installation test.
 

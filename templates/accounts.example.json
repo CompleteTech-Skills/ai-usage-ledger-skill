@@ -1,36 +1,46 @@
 {
-  "_comment": "Account registry and attribution rules. Rules are evaluated in order; the first match wins. Fill the registry from each host's credential files (see references/discovery.md for how to read the ChatGPT account id and plan from ~/.codex/auth.json and the Claude account from ~/.claude.json) and write one rule per piece of evidence. Keys are free-form but prefix with the provider (codex:, claude:) so the dashboard can colour them. Do not add a catch-all rule (an empty or tool-only \"when\" that names a real account): a call that matches no rule is reported as `unattributed` with billing unknown, and the dashboard and study show how many, so unmatched usage is never silently charged to an account.",
+  "_comment": "Copy to a private accounts.json and replace the synthetic names, plans, dates and prices with verified details. Rules use the first match. Keep plan and project rules before broader host rules. Remove unsupported rules and leave unmatched calls unattributed. Use pseudonyms and never include credentials. See the discovery guide for attribution and consent.",
+  "_source": "operator-supplied account rules",
   "accounts": {
-    "codex:<account-id-prefix>": {
+    "codex:metered": {
       "provider": "openai",
-      "label": "<email or workspace name>",
-      "emails": ["<email>"],
-      "chatgpt_account_id_prefix": "<first 8 hex of chatgpt_account_id>",
-      "orgs": ["<org titles from the id_token>"],
+      "label": "Metered workspace",
+      "plan": "usage-based",
+      "monthly_usd": 0,
+      "evidence": "Per-call plan and operator confirmation of the workspace"
+    },
+    "codex:primary": {
+      "provider": "openai",
+      "label": "Primary subscription",
       "plan": "ChatGPT Pro",
       "monthly_usd": 200,
-      "evidence": "<which auth.json, its last_refresh date>"
+      "evidence": "Operator confirmed the workstation plan and monthly price"
     },
-    "claude:<label>": {
+    "codex:project": {
+      "provider": "openai",
+      "label": "Project subscription",
+      "plan": "ChatGPT Plus",
+      "monthly_usd": 20,
+      "evidence": "Operator recorded a project account change on 2026-09-01"
+    },
+    "claude:primary": {
       "provider": "anthropic",
-      "label": "<email>",
-      "emails": ["<email>"],
+      "label": "Primary Claude subscription",
       "plan": "Claude Max 20x",
       "monthly_usd": 200,
-      "evidence": "<which .claude.json oauthAccount, rateLimitTier>"
+      "evidence": "Operator confirmed one subscription throughout the reporting period"
     },
-    "openclaw:api-keys": {"provider": "mixed", "label": "OpenClaw gateways (API keys / local models)", "plan": "usage-based or free", "monthly_usd": 0, "evidence": "gateway config"},
-    "opencode:openrouter": {"provider": "openrouter", "label": "opencode via OpenRouter", "plan": "usage-based", "monthly_usd": 0, "evidence": "opencode.db cost column"},
-    "copilot": {"provider": "github", "label": "GitHub Copilot", "plan": "Copilot subscription", "monthly_usd": 0, "evidence": "~/.copilot"}
+    "openclaw:gateway": {"provider": "mixed", "label": "OpenClaw gateway", "plan": "usage-based", "monthly_usd": 0, "evidence": "Operator confirmed metered gateway billing"},
+    "opencode:openrouter": {"provider": "openrouter", "label": "opencode via OpenRouter", "plan": "usage-based", "monthly_usd": 0, "evidence": "Operator confirmed metered provider billing"},
+    "copilot": {"provider": "github", "label": "GitHub Copilot", "plan": "Copilot subscription", "monthly_usd": 0, "evidence": "Operator confirmed employer-paid access"}
   },
   "rules": [
-    {"when": {"tool": "codex", "plan": "self_serve_business_usage_based"}, "account": "codex:<account-id-prefix>", "billing": "usage-based", "confidence": "medium",
-     "why": "the call itself is stamped usage-based (exact); which org owned it is inferred"},
-    {"when": {"tool": "codex", "host": "<host name>"}, "account": "codex:<account-id-prefix>", "billing": "subscription", "confidence": "medium", "why": "that host's ~/.codex/auth.json; assumed for its whole history"},
-    {"when": {"tool": "codex", "host": "<host name>", "cwd_contains": "<project dir fragment>", "date_from": "YYYY-MM-DD"}, "account": "codex:<other-id>", "billing": "subscription", "confidence": "medium", "why": "a saved auth switch for that project from that date"},
-    {"when": {"tool": "claude-code", "host": "<host name>"}, "account": "claude:<label>", "billing": "subscription", "confidence": "high", "why": ".claude.json oauthAccount on that host"},
-    {"when": {"tool": "openclaw"}, "account": "openclaw:api-keys", "billing": "usage-based", "confidence": "high", "why": "gateway calls providers directly"},
-    {"when": {"tool": "opencode"}, "account": "opencode:openrouter", "billing": "usage-based", "confidence": "high", "why": "opencode logs its own cost"},
-    {"when": {"tool": "copilot-cli"}, "account": "copilot", "billing": "subscription", "confidence": "high", "why": "Copilot CLI"}
+    {"when": {"tool": "codex", "host": "windows", "plan": "self_serve_business_usage_based"}, "account": "codex:metered", "billing": "usage-based", "confidence": "high", "why": "The call records metered billing and this host uses one metered workspace"},
+    {"when": {"tool": "codex", "host": "windows", "cwd_contains": "sample-project", "date_from": "2026-09-01"}, "account": "codex:project", "billing": "subscription", "confidence": "medium", "why": "The operator switched this project to a separate subscription on that date"},
+    {"when": {"tool": "codex", "host": "windows"}, "account": "codex:primary", "billing": "subscription", "confidence": "medium", "why": "The operator confirmed the primary subscription for remaining workstation calls"},
+    {"when": {"tool": "claude-code", "host": "windows"}, "account": "claude:primary", "billing": "subscription", "confidence": "high", "why": "One verified subscription on the workstation"},
+    {"when": {"tool": "openclaw", "host": "server"}, "account": "openclaw:gateway", "billing": "usage-based", "confidence": "high", "why": "The approved server uses a single metered gateway"},
+    {"when": {"tool": "opencode", "host": "wsl-ubuntu"}, "account": "opencode:openrouter", "billing": "usage-based", "confidence": "medium", "why": "The operator confirmed one provider for the distro"},
+    {"when": {"tool": "copilot-cli", "host": "windows"}, "account": "copilot", "billing": "subscription", "confidence": "high", "why": "One employer-paid subscription on this host"}
   ]
 }
