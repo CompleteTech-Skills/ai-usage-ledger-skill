@@ -22,9 +22,18 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+if __package__:
+    from .safety import is_credential_file
+else:
+    from safety import is_credential_file
+
 SCHEMA = "plandex-usage/1"
+CHECKPOINT_FORMAT = "plandex-checkpoint/1"
 MAX_LINE = 1024 * 1024
 MAX_COUNT = 2**53 - 1
+MAX_TIMESTAMP_CHARS = 64
+PREFIX_BLOCK_BYTES = 64 * 1024
+MAX_NATIVE_COST = Decimal("1e12")
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:+-]{0,255}\Z")
 STATUSES = {"completed", "error", "cancelled", "interrupted"}
@@ -65,7 +74,7 @@ def decode(raw):
 
 
 def local_path(value, suffix=None):
-    if not isinstance(value, str) or not value or any(ord(c) < 32 for c in value):
+    if not isinstance(value, str) or not value or any(c < " " for c in value):
         raise CollectionError("expected a plain absolute local path")
     if value.startswith(("//", "\\\\")) or "://" in value or ".." in Path(value).parts:
         raise CollectionError("remote paths and parent traversal are not supported; copy an approved export locally")
@@ -101,10 +110,16 @@ def identifier(value, model=False):
     return isinstance(value, str) and bool((MODEL_RE if model else ID_RE).fullmatch(value))
 
 
+def _reject_credentials(path):
+    # Retain the exporter's stricter substring ban as well as the common
+    # credential directory, key-file and environment-file exclusions.
+    if is_credential_file(path) or re.search(r"auth|credential|secret|password", path.name, re.I):
+        raise CollectionError("refusing a credential-like configuration or export path")
+
+
 def load_config(path):
     path = local_path(str(path), ".json")
-    if re.search(r"auth|credential|secret|password|^\.env", path.name, re.I):
-        raise CollectionError("refusing a credential-like configuration filename")
+    _reject_credentials(path)
     with read_file(path) as fh:
         raw = fh.read(MAX_LINE + 1)
     if len(raw) > MAX_LINE:
@@ -151,12 +166,12 @@ def validate_config(config):
             for value in values:
                 local_path(value, ".jsonl" if field == "files" else None)
         for directory in source.get("directories", []):
-            if not identifier(Path(directory).name):
-                raise CollectionError("export directory must have a plain name")
+            root = Path(directory)
+            if not identifier(root.name) or is_credential_file(root):
+                raise CollectionError("export directory must have a plain, non-credential path")
         for filename in source.get("files", []):
             p = local_path(filename, ".jsonl")
-            if re.search(r"auth|credential|secret|password|^\.env", p.name, re.I):
-                raise CollectionError("refusing a credential-like source filename")
+            _reject_credentials(p)
             if str(p) in paths:
                 raise CollectionError("each export file may belong to only one configured source")
             paths.add(str(p))
@@ -164,7 +179,7 @@ def validate_config(config):
 
 
 def timestamp(value):
-    if not isinstance(value, str) or len(value) > 64:
+    if not isinstance(value, str) or len(value) > MAX_TIMESTAMP_CHARS:
         raise ValueError("missing_timestamp")
     dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     if dt.tzinfo is None:
@@ -268,7 +283,7 @@ def normalize(row, source, evidence):
             amount = Decimal(str(cost["amount"]))
             currency = cost["currency"]
             provenance = cost["provenance"]
-            if not amount.is_finite() or amount < 0 or amount > Decimal("1e12"):
+            if not amount.is_finite() or amount < 0 or amount > MAX_NATIVE_COST:
                 raise ValueError
             if not isinstance(currency, str) or not re.fullmatch("[A-Z]{3}", currency):
                 raise ValueError
@@ -281,7 +296,7 @@ def normalize(row, source, evidence):
         gaps.append("native_cost_unavailable")
     event = {
         "tool": "plandex", "host": "plandex-" + pseudonym(sid, "source", sid),
-        "request_id": rid, "ts": ts, "date": ts[:10],
+        "request_id": rid, "ts": ts, "date": ts.partition("T")[0],
         "session": pseudonym(sid, "session", attribution["session_id"] or row["plan_id"]),
         "model": row["model"], "provider": row["provider"],
         "input_uncached": inp - read - write, "cache_read": read, "cache_write": write,
@@ -307,11 +322,11 @@ def normalize(row, source, evidence):
 
 def private_directory(value):
     path = local_path(str(value))
-    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
     if not path.is_dir():
         raise CollectionError("output path is not a directory")
     if os.name != "nt":
-        os.chmod(path, 0o700)
+        os.chmod(path, stat.S_IRWXU)
     return path
 
 
@@ -365,6 +380,94 @@ def discover(config):
     return result
 
 
+def _checkpoint_value(db, key, expected, mismatch):
+    """Initialize or check immutable metadata inside the immediate transaction."""
+    saved = db.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+    if saved is None:
+        db.execute("INSERT INTO meta (key, value) VALUES (?, ?)", (key, expected))
+    elif saved[0] != expected:
+        raise CollectionError(mismatch)
+
+
+def _cache_record(db, source, raw, counters):
+    """Keep only the approved evidence from one complete journal line."""
+    evidence = hashlib.sha256(raw).hexdigest()
+    try:
+        row = decode(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        row = None
+    rid, event, gaps, tokens = normalize(row, source, evidence)
+    if gaps == ["outside_scope"]:
+        counters["outside_scope_records"] += 1
+        return
+    if gaps == ["attempt_start"]:
+        db.execute("INSERT OR IGNORE INTO starts VALUES (?)", (rid,))
+        return
+    # Hash only validated, privacy-filtered evidence, never arbitrary source
+    # fields. A terminal attempt is immutable, even when incomplete.
+    clean_event = dict(event) if event else None
+    if clean_event:
+        clean_event.pop("plandex_evidence")
+    if rid and isinstance(row, dict) and row.get("kind") == "attempt":
+        final_digest = digest([clean_event, gaps, tokens, raw_evidence(row)])
+        existing = db.execute("SELECT digest FROM ends WHERE id=?", (rid,)).fetchone()
+        if existing and existing[0] != final_digest:
+            raise CollectionError("conflicting immutable Plandex attempt: " + rid)
+        db.execute("INSERT OR IGNORE INTO ends VALUES (?, ?)", (rid, final_digest))
+    for code in gaps:
+        gap_id = digest([source["source_id"], rid or evidence, code])
+        safe = {"code": code, "attempt": rid, "known_tokens": tokens,
+                "known_raw_usage": raw_evidence(row) if rid else {}, "record_sha256": evidence}
+        db.execute("INSERT OR IGNORE INTO gaps VALUES (?, ?, ?)", (gap_id, code, canonical(safe)))
+    if event:
+        event_digest = digest(clean_event)
+        old = db.execute("SELECT digest FROM events WHERE id=?", (rid,)).fetchone()
+        if old and old[0] != event_digest:
+            raise CollectionError("conflicting normalized Plandex attempt: " + rid)
+        cur = db.execute("INSERT OR IGNORE INTO events VALUES (?, ?, ?)", (rid, event_digest, canonical(event)))
+        counters["new_cached_events"] += cur.rowcount
+
+
+def _collect_file(db, source, filename, counters):
+    """Verify the saved prefix and advance only past complete records."""
+    path_id = digest([source["source_id"], filename])
+    saved = db.execute("SELECT pos, prefix FROM offsets WHERE path=?", (path_id,)).fetchone()
+    pos, prior_hash = saved if saved else (0, hashlib.sha256(b"").hexdigest())
+    prefix = hashlib.sha256()
+    try:
+        fh = read_file(local_path(filename, ".jsonl"))
+    except (OSError, CollectionError):
+        counters["unavailable_files"] += 1
+        return
+    with fh:
+        remaining = pos
+        while remaining:
+            chunk = fh.read(min(PREFIX_BLOCK_BYTES, remaining))
+            if not chunk:
+                break
+            prefix.update(chunk)
+            remaining -= len(chunk)
+        if remaining or prefix.hexdigest() != prior_hash:
+            # Rotation/copy-truncation/rewrite: revalidate each immutable identity.
+            counters["restarted_files"] += 1
+            fh.seek(0)
+            pos, prefix = 0, hashlib.sha256()
+        while True:
+            raw = fh.readline(MAX_LINE + 1)
+            if not raw:
+                break
+            if len(raw) > MAX_LINE:
+                raise CollectionError("export line exceeds safety limit")
+            if not raw.endswith(b"\n"):
+                counters["partial_tail_files"] += 1
+                break
+            counters["parsed_lines"] += 1
+            prefix.update(raw)
+            pos += len(raw)
+            _cache_record(db, source, raw, counters)
+        db.execute("INSERT OR REPLACE INTO offsets VALUES (?, ?, ?)", (path_id, pos, prefix.hexdigest()))
+
+
 def collect(config, out_dir, store_kind=None, store_path=None):
     """Incremental parsing with append-prefix verification and replay-safe checkpoints.
 
@@ -403,10 +506,10 @@ def collect(config, out_dir, store_kind=None, store_path=None):
         metadata = cache.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise CollectionError("checkpoint must be a regular, non-hardlinked file")
-    fd = os.open(cache, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(cache, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), stat.S_IRUSR | stat.S_IWUSR)
     os.close(fd)
     if os.name != "nt":
-        os.chmod(cache, 0o600)
+        os.chmod(cache, stat.S_IRUSR | stat.S_IWUSR)
     db = sqlite3.connect(cache, timeout=1)
     try:
         db.executescript("""
@@ -418,92 +521,16 @@ def collect(config, out_dir, store_kind=None, store_path=None):
           CREATE TABLE IF NOT EXISTS gaps (id TEXT PRIMARY KEY, code TEXT NOT NULL, payload TEXT NOT NULL);
         """)
         db.execute("BEGIN IMMEDIATE")
-        fmt = db.execute("SELECT value FROM meta WHERE key='format'").fetchone()
-        if fmt and fmt[0] != "plandex-checkpoint/1":
-            raise CollectionError("unsupported checkpoint format")
-        db.execute("INSERT OR IGNORE INTO meta VALUES ('format', 'plandex-checkpoint/1')")
+        _checkpoint_value(db, "format", CHECKPOINT_FORMAT, "unsupported checkpoint format")
         fingerprint = digest(config)
-        previous = db.execute("SELECT value FROM meta WHERE key='config'").fetchone()
-        if previous and previous[0] != fingerprint:
-            raise CollectionError("approved scope/configuration changed; use a new checkpoint directory, keeping the same ledger store")
-        db.execute("INSERT OR IGNORE INTO meta VALUES ('config', ?)", (fingerprint,))
+        _checkpoint_value(db, "config", fingerprint,
+                          "approved scope/configuration changed; use a new checkpoint directory, keeping the same ledger store")
         counters = Counter()
         for source in config["sources"]:
             files, unavailable = source_files(source)
             counters["unavailable_directories"] += unavailable
             for filename in files:
-                path_id = digest([source["source_id"], filename])
-                saved = db.execute("SELECT pos, prefix FROM offsets WHERE path=?", (path_id,)).fetchone()
-                pos, prior_hash = saved if saved else (0, hashlib.sha256(b"").hexdigest())
-                prefix = hashlib.sha256()
-                try:
-                    fh = read_file(local_path(filename, ".jsonl"))
-                except (OSError, CollectionError):
-                    counters["unavailable_files"] += 1
-                    continue
-                with fh:
-                    remaining = pos
-                    while remaining:
-                        chunk = fh.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        prefix.update(chunk)
-                        remaining -= len(chunk)
-                    if remaining or prefix.hexdigest() != prior_hash:
-                        # Rotation/copy-truncation/rewrite: revalidate each immutable identity.
-                        counters["restarted_files"] += 1
-                        fh.seek(0)
-                        pos, prefix = 0, hashlib.sha256()
-                    while True:
-                        raw = fh.readline(MAX_LINE + 1)
-                        if not raw:
-                            break
-                        if len(raw) > MAX_LINE:
-                            raise CollectionError("export line exceeds safety limit")
-                        if not raw.endswith(b"\n"):
-                            counters["partial_tail_files"] += 1
-                            break
-                        counters["parsed_lines"] += 1
-                        prefix.update(raw)
-                        pos += len(raw)
-                        evidence = hashlib.sha256(raw).hexdigest()
-                        try:
-                            row = decode(raw)
-                        except (ValueError, UnicodeError, RecursionError):
-                            row = None
-                        rid, event, gaps, tokens = normalize(row, source, evidence)
-                        if gaps == ["outside_scope"]:
-                            counters["outside_scope_records"] += 1
-                            continue
-                        if gaps == ["attempt_start"]:
-                            db.execute("INSERT OR IGNORE INTO starts VALUES (?)", (rid,))
-                            continue
-                        if rid and isinstance(row, dict) and row.get("kind") == "attempt":
-                            # Hash only validated, privacy-filtered evidence, never arbitrary
-                            # source fields. A terminal attempt is immutable, even when incomplete.
-                            clean_event = dict(event) if event else None
-                            if clean_event:
-                                clean_event.pop("plandex_evidence")
-                            final_digest = digest([clean_event, gaps, tokens, raw_evidence(row)])
-                            existing = db.execute("SELECT digest FROM ends WHERE id=?", (rid,)).fetchone()
-                            if existing and existing[0] != final_digest:
-                                raise CollectionError("conflicting immutable Plandex attempt: " + rid)
-                            db.execute("INSERT OR IGNORE INTO ends VALUES (?, ?)", (rid, final_digest))
-                        for code in gaps:
-                            gap_id = digest([source["source_id"], rid or evidence, code])
-                            safe = {"code": code, "attempt": rid, "known_tokens": tokens,
-                                    "known_raw_usage": raw_evidence(row) if rid else {}, "record_sha256": evidence}
-                            db.execute("INSERT OR IGNORE INTO gaps VALUES (?, ?, ?)", (gap_id, code, canonical(safe)))
-                        if event:
-                            clean = dict(event)
-                            clean.pop("plandex_evidence")
-                            ed = digest(clean)
-                            old = db.execute("SELECT digest FROM events WHERE id=?", (rid,)).fetchone()
-                            if old and old[0] != ed:
-                                raise CollectionError("conflicting normalized Plandex attempt: " + rid)
-                            cur = db.execute("INSERT OR IGNORE INTO events VALUES (?, ?, ?)", (rid, ed, canonical(event)))
-                            counters["new_cached_events"] += cur.rowcount
-                    db.execute("INSERT OR REPLACE INTO offsets VALUES (?, ?, ?)", (path_id, pos, prefix.hexdigest()))
+                _collect_file(db, source, filename, counters)
         events_path = output / "events.plandex.jsonl"
         with closing(db.execute("SELECT payload FROM events ORDER BY id")) as cursor:
             atomic_lines(events_path, (r[0] for r in cursor))

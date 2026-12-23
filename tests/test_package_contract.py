@@ -71,7 +71,7 @@ class PackageContractTests(unittest.TestCase):
                 self.assertTrue(package.validate(self.root))
         self.manifest["entrypoints"] = ["scripts/render.py"]
         self.save()
-        for target in ("missing.md", "%2e%2e/outside", "//outside/file", "file:///etc/passwd", "file:example.md"):
+        for target in ("missing.md", "%2e%2e/outside", "//outside/file", "file:///outside.md", "file:example.md"):
             (self.root / "ONBOARDING.md").write_text(f"[Bad]({target})", encoding="utf-8")
             self.assertTrue(package.validate(self.root))
 

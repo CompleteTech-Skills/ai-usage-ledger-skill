@@ -13,6 +13,7 @@ import json
 import math
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 from collections import defaultdict
@@ -37,6 +38,17 @@ TOKEN_FIELDS = ("input_uncached", "cache_read", "cache_write", "output", "reason
 TTL_FIELDS = ("cache_write_5m", "cache_write_1h")
 RATE_FIELDS = ("input", "cache_read", "cache_write_5m", "cache_write_1h", "output")
 READ_FIELDS = ("ts", "tool", "host", "session", "model", *TOKEN_FIELDS, *TTL_FIELDS, "cost_usd")
+# Project only the four pricing/coverage flags needed from the private extra data.
+_SQL_METADATA = (
+    "CASE WHEN tool='mu' AND version='mu-usage/1' THEN "
+    "json_extract(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, '$.usage_pricing_eligible') END",
+    "CASE WHEN tool='mini-swe-agent' THEN "
+    "json_type(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, '$.partial') END",
+    "CASE WHEN tool='mini-swe-agent' THEN "
+    "json_extract(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, '$.unclassified_tokens') END",
+    "CASE WHEN tool='mini-swe-agent' THEN "
+    "json_type(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, '$.unclassified_tokens') END",
+)
 EXPORT_FIELDS = ("ts", "tool", "model", *TOKEN_FIELDS, "unclassified_tokens", *TTL_FIELDS, "priced_as", "pricing_status",
                  "pricing_note", "api_equivalent_usd", "without_cache_usd", "cache_savings_usd")
 COST_FIELDS = ("api_equivalent_usd", "without_cache_usd", "cache_savings_usd", "assumed_cost_usd")
@@ -134,28 +146,21 @@ def iter_stored_events(kind, path, *, include_source=False):
     if kind == "sqlite":
         db = ledger_query.open_db(kind, str(path))
         try:
-            select = ", ".join(fields)
+            # Schema discovery only chooses a fixed projection, never a database-supplied identifier.
+            projection = READ_FIELDS
             if include_source:
                 columns = {row[1] for row in db.execute("PRAGMA table_info(events)")}
-                if "src" not in columns:
-                    select = ", ".join(READ_FIELDS) + ", NULL AS src"
-            cursor = db.execute("SELECT %s, CASE WHEN tool='mu' AND version='mu-usage/1' "
-                                "THEN json_extract(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, "
-                                "'$.usage_pricing_eligible') END, CASE WHEN tool='mini-swe-agent' "
-                                "THEN json_type(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, "
-                                "'$.partial') END, CASE WHEN tool='mini-swe-agent' "
-                                "THEN json_extract(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, "
-                                "'$.unclassified_tokens') END, CASE WHEN tool='mini-swe-agent' "
-                                "THEN json_type(CASE WHEN json_valid(extra) THEN extra ELSE '{}' END, "
-                                "'$.unclassified_tokens') END FROM events" % select)
-            for row in cursor:
-                event = dict(zip(fields, row[:-4]))
-                event["usage_pricing_eligible"] = False if row[-4] == 0 else None
+                projection = (*READ_FIELDS, "src" if "src" in columns else "NULL AS src")
+            query = " ".join(("SELECT", ", ".join(projection + _SQL_METADATA), "FROM events"))
+            for row in db.execute(query):
+                event = dict(zip(fields, row))
+                eligible, partial, unclassified, json_type = row[len(fields):]
+                event["usage_pricing_eligible"] = False if eligible == 0 else None
                 if event["tool"] == "mini-swe-agent":
-                    event["partial"] = row[-3] == "true"
+                    event["partial"] = partial == "true"
                     # JSON1 extracts booleans as integers; preserve their type
                     # so every backend rejects them as token counts below.
-                    event["unclassified_tokens"] = row[-1] == "true" if row[-1] in ("true", "false") else row[-2]
+                    event["unclassified_tokens"] = json_type == "true" if json_type in ("true", "false") else unclassified
                 yield event
         finally:
             db.close()
@@ -457,7 +462,7 @@ def render_report(data, pricing, brand, theme):
                  ["Sessions with recorded calls", integer(data["sessions"])],
                  [priced_label, money(totals["api_equivalent_usd"])],
                  ["Equivalent without caching (priced calls)", money(totals["without_cache_usd"])],
-                 ["Estimated cache savings (priced calls)", "%s (%.1f%%)" % (money(totals["cache_savings_usd"]), 100 * cache_pct)],
+                 ["Estimated cache savings (priced calls)", "{} ({:.1%})".format(money(totals["cache_savings_usd"]), cache_pct)],
                  ["Unpriced calls / tokens", "%s / %s" % (integer(totals["unpriced_calls"]), integer(totals["unpriced_tokens"]))]]),
              "These are API token equivalents using the supplied rate snapshot; rate tiers are listed below. "
              "They are not invoices or actual subscription charges. No additional tier or regional premiums are "
@@ -485,7 +490,7 @@ def render_report(data, pricing, brand, theme):
     share = data["pricing"]["assumed_share_of_priced_cost"]
     parts.append("Assumed rates account for %s calls, %s tokens and %s of the priced API equivalent (%s)." % (
         integer(totals["assumed_calls"]), integer(totals["assumed_tokens"]), money(totals["assumed_cost_usd"]),
-        "%.1f%%" % (100 * share) if share is not None else "share unavailable: no priced cost"))
+        format(share, ".1%") if share is not None else "share unavailable: no priced cost"))
     exceptions = data["pricing"]["exceptions"]
     if exceptions:
         parts.append(table(["Model", "Applied model", "Status", "Calls", "Reason"], [
@@ -608,7 +613,7 @@ def generate_report(config, since, until=None, tz=None, out=None, pricing_path=N
         output = Path(tempfile.mkdtemp(prefix="usage-%s-" % generated.strftime("%Y%m%d-%H%M%S"), dir=reports))
     else:
         _check_out(explicit_out)
-        explicit_out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        explicit_out.mkdir(parents=True, exist_ok=True, mode=stat.S_IRWXU)
         output = explicit_out
     safety.private_dir(str(output))
     # A second writer sees a nonempty directory; exclusive output opens never overwrite a file.

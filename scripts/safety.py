@@ -24,6 +24,7 @@ Standard library only.
 import contextlib
 import html
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -33,6 +34,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 HOST_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 IS_POSIX = os.name != "nt"
 ALLOW_SHARED_ENV = "AI_USAGE_LEDGER_ALLOW_SHARED"
+INVENTORY_TIMEOUT_SECONDS = 20
 SSH_TARGET_RE = re.compile(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$")
 REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
 INTERPRETER_RE = re.compile(r"^(?:python3?(?:\.\d+)?|/[A-Za-z0-9._/-]+/python3?(?:\.\d+)?)$")
@@ -66,17 +68,17 @@ def check_path(value, what="path"):
 
 
 def validate_ssh_host(host):
-    """SSH hosts: the target, the remote scratch directory and the interpreter are passed to a remote shell."""
+    """Validate SSH arguments. An omitted staging parent uses the remote interpreter's temp directory."""
     target = str(host.get("ssh") or "")
-    if not SSH_TARGET_RE.match(target):
+    if target.startswith("-") or not SSH_TARGET_RE.fullmatch(target):
         raise UnsafeValue("ssh target must be host or user@host without options or spaces: %r" % target)
-    remote_tmp = str(host.get("remote_tmp") or "/tmp/ai-usage-ledger")
-    if not REMOTE_PATH_RE.match(remote_tmp) or ".." in remote_tmp:
+    remote_tmp = str(host.get("remote_tmp") or "")
+    if remote_tmp and (not REMOTE_PATH_RE.fullmatch(remote_tmp) or ".." in remote_tmp):
         raise UnsafeValue("remote_tmp must be an absolute path of [A-Za-z0-9._/-]: %r" % remote_tmp)
     python = str(host.get("python") or "python3")
-    if not INTERPRETER_RE.match(python):
+    if not INTERPRETER_RE.fullmatch(python):
         raise UnsafeValue("python must be python3, python, python3.N or an absolute path to one: %r" % python)
-    return target, remote_tmp, python
+    return target, posixpath.normpath(remote_tmp) if remote_tmp else None, python
 
 
 def validate_local_python(host, default):
@@ -95,10 +97,10 @@ def validate_local_python(host, default):
 
 def validate_wsl_host(host):
     distro = str(host.get("distro") or "Ubuntu")
-    if not DISTRO_RE.match(distro):
+    if not DISTRO_RE.fullmatch(distro):
         raise UnsafeValue("WSL distro name is not plain: %r" % distro)
     python = str(host.get("python") or "python3")
-    if not INTERPRETER_RE.match(python):
+    if not INTERPRETER_RE.fullmatch(python):
         raise UnsafeValue("python must be python3, python, python3.N or an absolute path to one: %r" % python)
     return distro, python
 
@@ -200,7 +202,7 @@ def refuse_if_shared(path, what="configuration"):
 
 
 def check_host_name(name):
-    if not HOST_NAME_RE.match(str(name or "")):
+    if not HOST_NAME_RE.fullmatch(str(name or "")):
         raise UnsafeValue("host name must be plain [A-Za-z0-9._-]: %r" % str(name)[:60])
     return str(name)
 
@@ -220,7 +222,7 @@ def safe_relative(rel):
     """An archive-relative path: no absolute prefix, no '..' component, no empty result."""
     r = str(rel).replace("\\", "/").strip("/")
     parts = [x for x in r.split("/") if x not in ("", ".")]
-    if not parts or any(x == ".." for x in parts) or re.match(r"^[A-Za-z]:", parts[0]) and len(parts[0]) == 2 and False:
+    if not parts or ".." in parts or re.match(r"^[A-Za-z]:", parts[0]):
         raise UnsafeValue("unsafe relative path: %r" % str(rel)[:80])
     return "/".join(parts)
 
@@ -308,20 +310,55 @@ if __name__ == "__main__":
     print(json.dumps(sanitize_branding(json.loads(sys.stdin.read() or "{}")), indent=2))
 
 # ---------------------------------------------------------------------------------------------- shared predicates
-_CRED_BASENAMES = ("auth.json", ".credentials.json", "credentials.json", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_CRED_PATTERNS = re.compile(r"(?:^|[^a-z])(?:token|secret|credential|password|passwd|apikey|api_key)(?:[^a-z]|$)|\.pem$|\.key$|\.p12$|\.pfx$|^\.env\.|^id_rsa|^id_ed25519", re.IGNORECASE)
+_CRED_BASENAMES = {"auth.json", ".claude.json"}
+_CRED_PATTERNS = re.compile(
+    r"(?:^|[^a-z])(?:token|secrets?|credentials?|password|passwd|api_?key)(?:[^a-z]|$)"
+    r"|\.(?:pem|key|p12|pfx)$|^\.env|^id_(?:rsa|ed25519|ecdsa|dsa)",
+    re.IGNORECASE,
+)
 _CRED_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker"}
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_]|\x9b[0-?]*[ -/]*[@-~]")
 _CTRL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 
-def is_credential_file(path):
-    """True for anything that looks like a credential, key or secret store: never archived, scanned or copied."""
-    p = str(path or "").replace("\\", "/")
-    base = p.rstrip("/").split("/")[-1]
-    if base.lower() in _CRED_BASENAMES or _CRED_PATTERNS.search(base):
+def is_credential_file(path, *, allow_claims=False):
+    """Private input names must stay out of scanners and archives, including optional account labels."""
+    parts = str(path or "").replace("\\", "/").rstrip("/").lower().split("/")
+    base = parts[-1]
+    if base in _CRED_BASENAMES or _CRED_PATTERNS.search(base) or (not allow_claims and base.endswith(".claims.json")):
         return True
-    return any(part in _CRED_DIRS for part in p.split("/")[:-1])
+    return any(part in _CRED_DIRS for part in parts[:-1])
+
+
+def private_account_name(path):
+    """Check a JSON document or archive member without treating a token report as a login."""
+    return os.fspath(path).casefold().endswith(".json") and is_credential_file(path)
+
+
+def private_account_path(path):
+    return private_account_name(path) or private_account_name(os.path.realpath(path))
+
+
+def check_account_map(path):
+    """Use the same check for CLI overrides, manifests, saved preferences and packaging."""
+    if path and private_account_path(path):
+        raise UnsafeValue("Use a separate accounts.json for the account map, never a login or claims file.")
+    return path
+
+
+def checked_usage_source(path, *, remote=False):
+    """Validate a counter or database name before staging, including aliases on the source host."""
+    path = check_path(path, "usage source")
+    if remote:
+        if not REMOTE_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+            raise UnsafeValue("remote usage source must be a plain absolute path")
+        # The SSH host will resolve this path using its own filesystem before copying it.
+        resolved = path
+    else:
+        resolved = os.path.realpath(path)
+    if is_credential_file(path) or is_credential_file(resolved):
+        raise UnsafeValue("refusing to stage a credential-like usage source")
+    return resolved
 
 
 def clean_for_terminal(text, limit=4000):
@@ -351,6 +388,7 @@ def validate_study_url(value):
 
 
 _BROAD_DIRS = {"", "appdata", "roaming", "local", ".config", ".local", "share", "documents", "desktop", "downloads", "users", "home", "library", "application support"}
+_SYSTEM_ROOT_DIRS = {"home", "users", "root", "mnt", "srv", "opt", "var", "tmp"}
 
 
 def check_generic_root(path):
@@ -360,9 +398,10 @@ def check_generic_root(path):
     check_path(p, "generic root")
     home = os.path.expanduser("~").replace("\\", "/").rstrip("/")
     norm = p.lower()
-    if norm in ("", home.lower()) or re.fullmatch(r"[a-z]:", norm) or norm in ("/", "/home", "/users", "/root", "/mnt", "/srv", "/opt", "/var", "/tmp"):
-        raise UnsafeValue("generic root %r is a home, drive or system root; point it at the tool's own directory" % p)
     parts = [x for x in norm.split("/") if x]
+    system_root = norm.startswith("/") and len(parts) == 1 and parts[0] in _SYSTEM_ROOT_DIRS
+    if norm in ("", home.lower()) or re.fullmatch(r"[a-z]:", norm) or system_root:
+        raise UnsafeValue("generic root %r is a home, drive or system root; point it at the tool's own directory" % p)
     last = parts[-1] if parts else ""
     if last in _BROAD_DIRS:
         raise UnsafeValue("generic root %r is a broad directory; point it at the tool's own directory below it" % p)

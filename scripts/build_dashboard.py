@@ -1,30 +1,36 @@
 #!/usr/bin/env python3
 """Build a self-contained HTML dashboard from compiled/summary.json."""
+import argparse
 import glob
 import json
 import os
 import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import safety  # noqa: E402
+from build_report import RANKED_ROW_LIMIT, TOP_SESSION_ROWS, account_source_note, brand_blocks, load_json  # noqa: E402
 import html as _html  # noqa: E402
 
-src = sys.argv[1] if len(sys.argv) > 1 else "compiled/summary.json"
-dst = sys.argv[2] if len(sys.argv) > 2 else "compiled/agent-ledger.html"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("src", nargs="?", default="compiled/summary.json")
+parser.add_argument("dst", nargs="?", default="compiled/agent-ledger.html")
+parser.add_argument("config", nargs="?", help="optional report config JSON")
+args = parser.parse_args()
+src, dst = args.src, args.dst
 CFG = {}
-if len(sys.argv) > 3 and os.path.isfile(sys.argv[3]):
-    safety.refuse_if_shared(sys.argv[3], "report config")  # it decides branding, links and notes on the page: refuse a shared file
-    CFG = json.load(open(sys.argv[3], encoding="utf-8"))
-S = json.load(open(src, encoding="utf-8"))
+if args.config and os.path.isfile(args.config):
+    safety.refuse_if_shared(args.config, "report config")
+    CFG = load_json(args.config)
+S = load_json(src)
 A = {}
 ap = os.path.join(os.path.dirname(src) or ".", "analysis.json")
 if os.path.isfile(ap):
-    A = json.load(open(ap, encoding="utf-8"))
+    A = load_json(ap)
 STATS = {}
 _stats_paths = {os.path.basename(os.path.dirname(p)): p for p in glob.glob(os.path.join(os.path.dirname(os.path.dirname(src) or "."), "scans", "*", "stats-cache.json"))}
 for host, sp in _stats_paths.items():
     if os.path.isfile(sp):
         try:
-            d = json.load(open(sp, encoding="utf-8"))
+            d = load_json(sp)
             mu = d.get("modelUsage", {})
             STATS[host] = {"lastComputedDate": d.get("lastComputedDate"), "firstSessionDate": d.get("firstSessionDate"), "totalSessions": d.get("totalSessions"),
                            "tokens": sum(sum(u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")) for u in mu.values()),
@@ -54,72 +60,16 @@ data = {
     "events": S["events"], "sessions": S["sessions"], "prompts": S["prompts"], "total": S["total"],
     "by_tool": S["by_tool"], "by_tool_host": S["by_tool_host"], "by_model": S["by_model"],
     "by_month_tool": S["by_month_tool"], "by_day_tool": S["by_day_tool"], "by_kind": S["by_kind"],
-    "by_entrypoint": S["by_entrypoint"], "by_project": S["by_project"][:25], "top_sessions": S["top_sessions"][:20],
+    "by_entrypoint": S["by_entrypoint"], "by_project": S["by_project"][:RANKED_ROW_LIMIT], "top_sessions": S["top_sessions"][:TOP_SESSION_ROWS],
     "inventory": S["inventory"],
     "costs": S.get("costs", {}),
     "accounts": S.get("accounts"),
+    "account_source_note": account_source_note(S.get("accounts")),
     "analysis": {k: A.get(k) for k in ("distributions", "session_distributions", "concentration", "validation", "sensitivity", "hour_weekday_calls", "blended_rates", "cache_ttl_split", "effort", "top_sessions", "model_month")} if A else None,
     "stats": STATS,
     "study_url": STUDY_URL,
     "config": {"excluded_note": CFG.get("dashboard_excluded_note", ""), "title": CFG.get("dashboard_title", "Agent Token Ledger"), "primary_claude_host": CFG.get("claude_primary_host")},
 }
-
-def _logo_data_uri(path, base_dir=None):
-    """Return a data: URI for a local image file (so the page stays self-contained), else the value unchanged."""
-    import base64
-    import mimetypes
-    if not path or str(path).startswith(("data:", "http://", "https://")):
-        return path
-    candidates = [path]
-    if base_dir:
-        candidates.insert(0, os.path.join(base_dir, path))
-    here = os.path.dirname(os.path.abspath(__file__))
-    candidates += [os.path.join(here, "..", path), os.path.join(here, "..", "assets", os.path.basename(path))]
-    for c in candidates:
-        if os.path.isfile(c):
-            mime = mimetypes.guess_type(c)[0] or "image/png"
-            with open(c, "rb") as fh:
-                return "data:%s;base64,%s" % (mime, base64.b64encode(fh.read()).decode("ascii"))
-    return path
-
-
-def brand_blocks(cfg, base_dir=None):
-    """Return (style_override_html, header_html, footer_html, fonts_link) from cfg['branding'], all values sanitised
-    by safety.sanitize_branding: text is HTML-escaped, colours/tokens/fonts validated, the logo is a local file
-    turned into a data URI, remote resources and extra CSS only when explicitly allowed."""
-    b = safety.sanitize_branding((cfg or {}).get("branding") or {}, base_dir, _logo_data_uri)
-    vars_ = []
-    if b.get("accent"):
-        vars_.append("--focus:%s;--brand-accent:%s" % (b["accent"], b["accent"]))
-    for k, var in (("font_display", "--font-display"), ("font_body", "--font-body"), ("font_mono", "--font-mono")):
-        if b.get(k):
-            vars_.append("%s:%s" % (var, b[k]))
-    light = "".join("--%s:%s;" % (k, v) for k, v in (b.get("light") or {}).items())
-    dark = "".join("--%s:%s;" % (k, v) for k, v in (b.get("dark") or {}).items())
-    style = "<style>:root{%s%s}" % (";".join(vars_) + (";" if vars_ else ""), light)
-    if dark:
-        style += "@media (prefers-color-scheme:dark){:root:not([data-theme=\"light\"]){%s}}:root[data-theme=\"dark\"]{%s}" % (dark, dark)
-    if b.get("font_display") or b.get("font_body") or b.get("font_mono"):
-        style += "h1,h2,h3,.tile .val{font-family:var(--font-display,inherit)}body{font-family:var(--font-body,inherit)}code,pre,.mono,td.n,th.n,svg{font-family:var(--font-mono,inherit)}"
-    style += (".brand .eyebrow{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--brand-accent,var(--ink-2))}"
-              ".brand .tagline{font-size:12px;color:var(--ink-3)}.brand .contact{font-size:11px;color:var(--ink-3);margin-left:auto;font-family:\"IBM Plex Mono\",monospace}")
-    style += b.get("extra_css", "") + "</style>"
-    header = ""
-    if b.get("logo") or b.get("name") or b.get("eyebrow"):
-        text = "".join([
-            ('<div class="eyebrow">%s</div>' % b["eyebrow"]) if b.get("eyebrow") else "",
-            ('<div class="name">%s</div>' % b["name"]) if b.get("name") else "",
-            ('<div class="tagline">%s</div>' % b["tagline"]) if b.get("tagline") else "",
-        ])
-        header = '<div class="brand">%s<div>%s</div>%s</div>' % (
-            ('<img src="%s" alt="%s">' % (b["logo"], b.get("name", "logo"))) if b.get("logo") else "",
-            text,
-            ('<div class="contact">%s</div>' % b["contact"]) if b.get("contact") else "")
-    footer = ('<div class="brandfoot">%s</div>' % b["footer"]) if b.get("footer") else ""
-    link = (safety.CSP_META_EXTERNAL if b.get("allow_external_resources") else safety.CSP_META)
-    if b.get("google_fonts_url"):
-        link += '<link rel="stylesheet" href="%s">' % b["google_fonts_url"]
-    return style, header, footer, link
 
 payload = json.dumps(data).replace("</", "<\\/")
 
@@ -370,12 +320,13 @@ const TOOL = {
 };
 const order = ["codex","claude-code","copilot-cli","opencode","openclaw"];
 const col = t => `var(${(TOOL[t]||{v:"--ink-3"}).v})`;
-const tname = t => (TOOL[t]||{name:t}).name;
+const tname = t => TOOL[t] ? TOOL[t].name : esc(t);
 const fmt = n => n.toLocaleString("en-US");
 const compact = n => { n = +n||0; if (n>=1e12) return (n/1e12).toFixed(2)+"T"; if (n>=1e9) return (n/1e9).toFixed(2)+"B"; if (n>=1e6) return (n/1e6).toFixed(1)+"M"; if (n>=1e3) return (n/1e3).toFixed(1)+"K"; return String(n); };
 const money = n => { n = +n||0; const a = Math.abs(n); const s = n<0?"-":""; if (a>=1e6) return s+"$"+(a/1e6).toFixed(2)+"M"; if (a>=1e4) return s+"$"+(a/1e3).toFixed(1)+"K"; return s+"$"+a.toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2}); };
 const moneyFull = n => "$"+(+n||0).toLocaleString("en-US",{minimumFractionDigits:2,maximumFractionDigits:2});
-const esc = s => String(s==null?"":s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const entities = {'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;'};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c=>entities[c]);
 const tip = document.getElementById("tip");
 function showTip(e, html){ tip.innerHTML = html; tip.style.display="block"; moveTip(e); }
 function moveTip(e){ const x = Math.min(e.clientX+14, window.innerWidth-280); tip.style.left = x+"px"; tip.style.top = (e.clientY+14)+"px"; }
@@ -408,7 +359,7 @@ const apiAll = T.api_cost_usd||0, noCache = T.cost_if_uncached_usd||0, cacheSave
 const uncoveredCost = apiAll - subApi;
 document.getElementById("heroCost").innerHTML = `
   <div class="tile lead"><div class="lab">API-equivalent cost, all tools</div><div class="val">${money(apiAll)}</div><div class="foot">${moneyFull(apiAll)} at list prices \u00b7 ${moneyFull(noCache)} if nothing had been cached</div></div>
-  <div class="tile"><div class="lab">Subscriptions actually paid</div><div class="val">${money(subPaid)}</div><div class="foot">${AT ? subEntries.length+" subscriptions: "+subEntries.map(([k,t])=>t.label.split(" / ").pop()+" ("+t.months+" mo)").join(", ") : Object.values(ST).map(t=>t.plan+" × "+t.months+" mo").join(" · ")}</div></div>
+  <div class="tile"><div class="lab">Subscriptions actually paid</div><div class="val">${money(subPaid)}</div><div class="foot">${AT ? subEntries.length+" subscriptions: "+subEntries.map(([k,t])=>esc(t.label.split(" / ").pop())+" ("+esc(t.months)+" mo)").join(", ") : Object.values(ST).map(t=>esc(t.plan)+" × "+esc(t.months)+" mo").join(" · ")}</div></div>
   <div class="tile"><div class="lab">Saved by subscribing</div><div class="val">${money(subApi - subPaid)}</div><div class="foot">${(subApi/subPaid).toFixed(1)}\u00d7 the subscription price in API terms${usageBased>0.5?" · "+moneyFull(usageBased)+" was usage-based (real spend)":(uncoveredCost>0.5?" · "+moneyFull(uncoveredCost)+" of other tools is real API spend":"")}</div></div>
   <div class="tile"><div class="lab">Saved by prompt caching</div><div class="val">${money(cacheSaved)}</div><div class="foot">${(100*cacheSaved/noCache).toFixed(0)}% off the uncached price \u00b7 ${(100*T.cache_read/(T.input_uncached+T.cache_read+T.cache_write)).toFixed(0)}% of prompt tokens were cache hits</div></div>`;
 
@@ -480,9 +431,20 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   let t = `<table><tr><th>Month</th>${tools.map(x=>`<th class="n">${tname(x)} API-eq.</th>`).join("")}<th class="n">Subscriptions</th><th class="n">API / sub</th></tr>`;
   let tsub=0, tapi=0;
   months.forEach(m=>{ const rs = rows.filter(r=>r.month===m); const api = rs.reduce((a,r)=>a+r.api_equivalent_usd,0); const sub = rs.reduce((a,r)=>a+r.subscription_usd,0); tsub+=sub; tapi+=api;
-    t += `<tr><td class="mono">${m}</td>${tools.map(x=>{const r=rs.find(r=>r.tool===x); return `<td class="n">${r?moneyFull(r.api_equivalent_usd):"\u2013"}</td>`;}).join("")}<td class="n">${moneyFull(sub)}</td><td class="n">${sub?(api/sub).toFixed(1)+"\u00d7":"\u2013"}</td></tr>`; });
-  t += `<tr><td><b>Total</b></td>${tools.map(x=>`<td class="n"><b>${moneyFull(rows.filter(r=>r.tool===x).reduce((a,r)=>a+r.api_equivalent_usd,0))}</b></td>`).join("")}<td class="n"><b>${moneyFull(tsub)}</b></td><td class="n"><b>${(tapi/tsub).toFixed(1)}\u00d7</b></td></tr></table>`;
-  t += `<p style="font-size:12px;color:var(--ink-3);margin:8px 0 0">${Object.values(ST).map(t=>`${t.plan}: ${moneyFull(t.subscription_usd)} paid over ${t.months} months of use vs ${moneyFull(t.api_equivalent_usd)} at API list price (${moneyFull(t.api_if_uncached_usd)} uncached).`).join(" ")}</p>`;
+    const costs = tools.map(x => {
+      const row = rs.find(r => r.tool === x);
+      return `<td class="n">${row ? moneyFull(row.api_equivalent_usd) : "–"}</td>`;
+    }).join("");
+    const ratio = sub ? (api/sub).toFixed(1) + "×" : "–";
+    t += `<tr><td class="mono">${esc(m)}</td>${costs}<td class="n">${moneyFull(sub)}</td><td class="n">${ratio}</td></tr>`;
+  });
+  const totals = tools.map(x => {
+    const total = rows.filter(r=>r.tool===x).reduce((a,r)=>a+r.api_equivalent_usd,0);
+    return `<td class="n"><b>${moneyFull(total)}</b></td>`;
+  }).join("");
+  t += `<tr><td><b>Total</b></td>${totals}<td class="n"><b>${moneyFull(tsub)}</b></td><td class="n"><b>${tsub ? (tapi/tsub).toFixed(1) + "×" : "–"}</b></td></tr></table>`;
+  const notes = Object.values(ST).map(t => esc(t.plan) + `: ${moneyFull(t.subscription_usd)} paid over ${esc(t.months)} months of use vs ${moneyFull(t.api_equivalent_usd)} at API list price (${moneyFull(t.api_if_uncached_usd)} uncached).`).join(" ");
+  t += `<p style="font-size:12px;color:var(--ink-3);margin:8px 0 0">${notes}</p>`;
   document.getElementById("subs").innerHTML = t;
 })();
 
@@ -519,7 +481,10 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   const toolOf = k => k.startsWith("codex")?"codex":k.startsWith("claude")?"claude-code":k.startsWith("openclaw")?"openclaw":k.startsWith("opencode")?"opencode":k==="copilot"?"copilot-cli":"codex";
   const rows = Object.entries(tot).sort((a,b)=>b[1].api_equivalent_usd-a[1].api_equivalent_usd);
   let t = `<table><tr><th>Account</th><th>Plan</th><th class="n">Months</th><th class="n">Paid</th><th class="n">API-equivalent</th><th class="n">If uncached</th><th class="n">API / sub</th><th class="n">Calls</th><th class="n">Tokens</th></tr>`;
-  rows.forEach(([k,r])=>{ const un = k==="unattributed"; t += `<tr><td>${un?"":`<span class="sw" style="background:${col(toolOf(k))}"></span>`}${esc(un?"unattributed":r.label)}<div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(un?"no rule matched":k)}</div></td><td>${esc(un?"unknown":r.plan)}</td><td class="n">${r.months}</td><td class="n">${moneyFull(r.subscription_usd)}</td><td class="n">${moneyFull(r.api_equivalent_usd)}</td><td class="n">${money(r.api_if_uncached_usd)}</td><td class="n">${r.api_to_sub_ratio!=null? r.api_to_sub_ratio+"×":(r.billing==="unknown"?"unknown":"usage-based")}</td><td class="n">${fmt(r.calls)}</td><td class="n">${compact(r.total)}</td></tr>`; });
+  rows.forEach(([k,r])=>{
+    const un = k==="unattributed";
+    const swatch = un ? "" : `<span class="sw" style="background:${col(toolOf(k))}"></span>`;
+    t += `<tr><td>${swatch}${esc(un?"unattributed":r.label)}<div class="mono" style="font-size:11px;color:var(--ink-3)">${esc(un?"no rule matched":k)}</div></td><td>${esc(un?"unknown":r.plan)}</td><td class="n">${r.months}</td><td class="n">${moneyFull(r.subscription_usd)}</td><td class="n">${moneyFull(r.api_equivalent_usd)}</td><td class="n">${money(r.api_if_uncached_usd)}</td><td class="n">${r.api_to_sub_ratio!=null? r.api_to_sub_ratio+"×":(r.billing==="unknown"?"unknown":"usage-based")}</td><td class="n">${fmt(r.calls)}</td><td class="n">${compact(r.total)}</td></tr>`; });
   // calls that matched no rule are never folded into a real account: they get their own row and a note
   const unRow = ((ACC.by_account||[]).find(r=>r.account==="unattributed")) || (tot.unattributed ? {calls: tot.unattributed.calls, total: tot.unattributed.total} : null);
   const unNote = unRow ? `<p style="font-size:12px;color:var(--ink-2);margin:8px 0 0"><b>Unattributed.</b> ${fmt(unRow.calls)} calls (${compact(unRow.total)} tokens) matched no rule in accounts.json and are listed as <span class="mono">unattributed</span> with billing unknown rather than assigned to an account; add a rule in accounts.json to attribute them.</p>` : "";
@@ -529,7 +494,14 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   const months = [...new Set((ACC.subscription_rows||[]).map(r=>r.month))].sort();
   const cell = (m,k) => (ACC.subscription_rows||[]).find(r=>r.month===m&&r.account===k);
   let u = `<table><tr><th>Month</th>${subAccts.map(k=>`<th class="n">${esc((reg[k]||{}).label||k).split(" / ").pop().split("@")[0]}</th>`).join("")}<th class="n">Subs paid</th></tr>`;
-  months.forEach(m=>{ const paid = subAccts.reduce((a,k)=>a+((cell(m,k)||{}).subscription_usd||0),0); u += `<tr><td class="mono">${m}</td>${subAccts.map(k=>{const c=cell(m,k); return `<td class="n">${c? money(c.api_equivalent_usd):"–"}</td>`;}).join("")}<td class="n">${moneyFull(paid)}</td></tr>`; });
+  months.forEach(m=>{
+    const paid = subAccts.reduce((a,k)=>a+((cell(m,k)||{}).subscription_usd||0),0);
+    const costs = subAccts.map(k=>{
+      const c = cell(m,k);
+      return `<td class="n">${c ? money(c.api_equivalent_usd) : "–"}</td>`;
+    }).join("");
+    u += `<tr><td class="mono">${esc(m)}</td>${costs}<td class="n">${moneyFull(paid)}</td></tr>`;
+  });
   document.getElementById("accountMonths").innerHTML = u + "</table>";
   // plans
   const plans = (ACC.by_plan||[]).filter(r=>r.tool==="codex").sort((a,b)=>b.total-a.total);
@@ -537,7 +509,7 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   plans.forEach(r=>{ v += `<tr><td class="mono">${esc(r.plan)}</td><td class="n">${fmt(r.calls)}</td><td class="n">${compact(r.total)}</td><td class="n">${moneyFull(r.api_cost_usd)}</td></tr>`; });
   document.getElementById("plans").innerHTML = v + "</table>";
   const ub = (ACC.by_billing_month||[]).filter(r=>r.billing==="usage-based");
-  document.getElementById("accountNote").innerHTML = `<b>How accounts were assigned.</b> Codex rollouts record the billing plan on every call but not the account id, so accounts are assigned by the ordered rules in accounts.json (host, plan, working directory, date), each with its evidence and confidence. Calls stamped <span class="mono">self_serve_business_usage_based</span> are billed per token rather than by subscription (${moneyFull(ub.reduce((a,r)=>a+r.api_cost_usd,0))} over ${ub.length} months, real spend at list rates). ${ACC.source==="host placeholders" ? "Accounts are per-host placeholders (credential files were not read; fill in accounts.json to name plans)." : ACC.source==="credential files, minimised" ? "Accounts come from credential files with identity minimised (pseudonymous ids and plan types only)." : "Claude accounts come from each host's <span class=\"mono\">.claude.json</span>."} ${(ACC.rules||[]).filter(r=>r.confidence!=="high").length} of ${(ACC.rules||[]).length} rules are below high confidence; challenge those first.`;
+  document.getElementById("accountNote").innerHTML = `<b>How accounts were assigned.</b> ${esc(D.account_source_note)} Codex rollouts can record the billing plan. Ordered rules in accounts.json use host, plan, working directory and date to assign calls. Calls marked <span class="mono">self_serve_business_usage_based</span> use per-token billing (${moneyFull(ub.reduce((a,r)=>a+r.api_cost_usd,0))} over ${ub.length} months at list rates). ${(ACC.rules||[]).filter(r=>r.confidence!=="high").length} of ${(ACC.rules||[]).length} rules are below high confidence. Check those first.`;
 })();
 
 // findings + coverage caveat
@@ -545,51 +517,92 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   const AN = D.analysis; const box = document.getElementById("findings"); const cov = document.getElementById("coverage");
   if (!AN) { box.hidden = true; cov.hidden = true; return; }
   const bt = Object.fromEntries(D.by_tool.map(r=>[r.tool,r]));
-  const br = AN.blended_rates||{}, cx = br.codex||{}, cl = br["claude-code"]||{};
+  const br = AN.blended_rates||{};
   const conc = (AN.concentration||{}).codex||{};
   const dirs = [...D.by_project].sort((a,b)=>b.total-a.total).slice(0,2);
   const tail = p => (p||"").replace(/\\/g,"/").replace(/\/$/,"").split("/").pop();
-  const dc = AN.distributions.codex||{}, sc = ST.codex||{}, sl = ST["claude-code"]||{};
   const sens = AN.sensitivity||{};
   const statsHosts = Object.keys(D.stats||{}); const primary = (D.config&&D.config.primary_claude_host) || statsHosts.sort((a,b)=>(D.stats[b].tokens||0)-(D.stats[a].tokens||0))[0];
   const win = primary ? D.stats[primary] : null; const winRow = D.by_tool_host.find(r=>r.tool==="claude-code"&&r.host===primary)||{};
-  const eff = AN.effort.codex||{}; const effTot = Object.values(eff).reduce((a,v)=>a+v.calls,0)||1;
-  const effTop = Object.entries(eff).sort((a,b)=>b[1].calls-a[1].calls).slice(0,3).map(([k,v])=>`${k} ${(100*v.calls/effTot).toFixed(0)}%`).join(", ");
   const subShare = (t,k) => { const r = D.by_kind.find(r=>r.tool===t&&r.kind===k); return r? r.total/bt[t].total : 0; };
+  const topDirectories = dirs.map(d => tail(d.cwd) + ` (${(100*d.total/T.total).toFixed(0)}%, ${fmt(d.sessions)} threads)`).join(" and ");
+  const mainTool = [...D.by_tool].sort((a,b)=>b.total-a.total)[0].tool;
+  const c = (AN.concentration||{})[mainTool]||conc;
+  const subShares = order.filter(t => bt[t] && bt[t].total)
+    .map(t => tname(t) + " " + (100 * subShare(t, "subagent")).toFixed(0) + "%")
+    .join(", ");
   const F = [
-    ["F01","High","Volume is concentrated", (()=>{ const mainTool=[...D.by_tool].sort((a,b)=>b.total-a.total)[0].tool; const c=(AN.concentration||{})[mainTool]||conc; return `${tail(dirs[0].cwd)} (${(100*dirs[0].total/T.total).toFixed(0)}%, ${fmt(dirs[0].sessions)} threads)${dirs[1]?` and ${tail(dirs[1].cwd)} (${(100*dirs[1].total/T.total).toFixed(0)}%, ${fmt(dirs[1].sessions)} threads)`:""}. Top 10% of ${tname(mainTool)} threads carry ${(100*(c.top10pct_share||0)).toFixed(0)}% of its tokens; the largest single thread ${(100*(c.top_session_share||0)).toFixed(1)}%.`; })()],
-    ["F02","High","The cache is doing the work", (()=>{ const mainTool=[...D.by_tool].sort((a,b)=>b.total-a.total)[0].tool; const d=(AN.distributions||{})[mainTool]||{}; const b=br[mainTool]||{}; return `Median ${tname(mainTool)} call re-sends ${compact((d.prompt_tokens_per_call||{}).p50||0)} prompt tokens for ${fmt((d.output_tokens_per_call||{}).p50||0)} output tokens; ${fmt(Math.round(b.prompt_tokens_per_output_token||0))} prompt tokens per output token. Caching removed ${(100*(T.cache_savings_usd/(T.cost_if_uncached_usd||1))).toFixed(0)}% of the list price overall.`; })()],
-    ["F03","Medium (class C)","Subscriptions vs list price", (()=>{ const rows=subEntries.slice(0,4).map(([k,t])=>`${(t.label||k).split(" / ").pop()} (${t.plan}): ${moneyFull(t.subscription_usd)} over ${t.months} mo against ${money(t.api_equivalent_usd)} (${t.api_to_sub_ratio}×)`); return (rows.length?rows.join("; "):"No subscription accounts configured")+". Assumes identical traffic on a metered key."; })()],
-    ["F04","High","Effort and fan-out are material", (()=>{ const mainTool=[...D.by_tool].sort((a,b)=>b.total-a.total)[0].tool; const e=AN.effort[mainTool]||{}; const et=Object.values(e).reduce((a,v)=>a+v.calls,0)||1; const top=Object.entries(e).sort((a,b)=>b[1].calls-a[1].calls).slice(0,3).map(([k,v])=>`${k} ${(100*v.calls/et).toFixed(0)}%`).join(", "); return `Reasoning is ${(100*T.reasoning/(T.output||1)).toFixed(0)}% of all output. ${tname(mainTool)} effort settings: ${top}. Sub-agent share: ${order.filter(t=>bt[t]&&bt[t].total).map(t=>`${tname(t)} ${(100*subShare(t,"subagent")).toFixed(0)}%`).join(", ")}.`; })()],
-    ["F05","High","Model mix over time", (()=>{ const top=[...D.by_model].sort((a,b)=>b.total-a.total)[0]; const mm=AN.model_month||{}; const months=Object.keys(mm).sort(); const last=months[months.length-1]; const lead=(mm[last]||[]).slice(0,3).map(r=>`${r.model} (${compact(r.total)})`).join(", "); return `${top.model} carries ${(100*top.total/T.total).toFixed(0)}% of all tokens; in ${last} the leading models by volume were ${lead}.`; })()],
+    ["F01","High","Volume is concentrated", (topDirectories || "No working directories recorded") + `. Top 10% of ${tname(mainTool)} threads carry ${(100*(c.top10pct_share||0)).toFixed(0)}% of its tokens; the largest single thread ${(100*(c.top_session_share||0)).toFixed(1)}%.`],
+    ["F02","High","The cache is doing the work", (()=>{ const d=(AN.distributions||{})[mainTool]||{}; const b=br[mainTool]||{}; return `Median ${tname(mainTool)} call re-sends ${compact((d.prompt_tokens_per_call||{}).p50||0)} prompt tokens for ${fmt((d.output_tokens_per_call||{}).p50||0)} output tokens; ${fmt(Math.round(b.prompt_tokens_per_output_token||0))} prompt tokens per output token. Caching removed ${(100*(T.cache_savings_usd/(T.cost_if_uncached_usd||1))).toFixed(0)}% of the list price overall.`; })()],
+    ["F03","Medium (class C)","Subscriptions vs list price", (()=>{ const rows=subEntries.slice(0,4).map(([k,t])=>(t.label||k).split(" / ").pop() + ` (${t.plan}): ${moneyFull(t.subscription_usd)} over ${t.months} mo against ${money(t.api_equivalent_usd)} (${t.api_to_sub_ratio}×)`); return (rows.length?rows.join("; "):"No subscription accounts configured")+". Assumes identical traffic on a metered key."; })()],
+    ["F04","High","Effort and fan-out are material", (()=>{ const e=AN.effort[mainTool]||{}; const et=Object.values(e).reduce((a,v)=>a+v.calls,0)||1; const top=Object.entries(e).sort((a,b)=>b[1].calls-a[1].calls).slice(0,3).map(([k,v])=>`${k} ${(100*v.calls/et).toFixed(0)}%`).join(", "); return `Reasoning is ${(100*T.reasoning/(T.output||1)).toFixed(0)}% of all output. ${tname(mainTool)} effort settings: ${top}. Sub-agent share: ${subShares}.`; })()],
+    ["F05","High","Model mix over time", (()=>{ const top=[...D.by_model].sort((a,b)=>b.total-a.total)[0]; const mm=AN.model_month||{}; const months=Object.keys(mm).sort(); const last=months[months.length-1]; const lead=(mm[last]||[]).slice(0,3).map(r=>r.model + ` (${compact(r.total)})`).join(", "); return top.model + ` carries ${(100*top.total/T.total).toFixed(0)}% of all tokens; in ${last} the leading models by volume were ${lead}.`; })()],
     ["F06","Low (class B)","Claude Code is under-counted", win? `Transcripts on ${primary} survive only the retention window. Claude Code's own counter reports ${compact(win.tokens)} tokens since ${(win.firstSessionDate||"").slice(0,10)}; surviving transcripts hold ${compact(winRow.total||0)}. Claude figures here are lower bounds.` : `Transcripts survive only 30 days; Claude figures are lower bounds.`],
-    ["F07","Medium","Price assumptions barely move the total", `${(100*sens.share_on_assumed_prices).toFixed(1)}% of API-equivalent cost (${money(sens.cost_on_assumed_prices)}) rests on models without a published rate. Halving or doubling those rates keeps the total between ${money(sens.band_if_assumed_prices_halved_or_doubled[0])} and ${money(sens.band_if_assumed_prices_halved_or_doubled[1])}.`],
+    ["F07","Medium","Sensitivity to assumed prices", `Models without a published rate account for ${(100*sens.share_on_assumed_prices).toFixed(1)}% of API-equivalent cost (${money(sens.cost_on_assumed_prices)}). Halving or doubling those rates keeps the total between ${money(sens.band_if_assumed_prices_halved_or_doubled[0])} and ${money(sens.band_if_assumed_prices_halved_or_doubled[1])}.`],
   ];
   box.innerHTML = F.map(([c,conf,h,t])=>`<div class="finding"><div class="code">${c}<b>${esc(conf)}</b></div><h3>${esc(h)}</h3><p>${esc(t)}</p></div>`).join("");
-  cov.innerHTML = win ? `<b>Coverage.</b> Claude Code deletes transcripts older than its retention window, so Claude transcripts on ${primary} cover only a recent window. Its own counter (class B evidence) records ${compact(win.tokens)} tokens across ${Object.keys(win.models).length} models since ${(win.firstSessionDate||"").slice(0,10)}, computed ${win.lastComputedDate}. Codex keeps rollouts indefinitely, so Codex coverage is complete for the scanned profiles.<br><br><b>Replay.</b> Spawned Codex threads carry a copy of their parent's history; the Codex app's own counter includes those copies and reports ${compact(D.inventory.reduce((a,i)=>a+i.roots.filter(r=>r.tool==="codex").reduce((b,r)=>b+(r.sqlite_tokens_used||0),0),0))} tokens for these profiles. De-duplicated, the same rollouts hold ${compact(bt.codex.total)} tokens of actual calls; the figures on this page are the de-duplicated ones.` : "";
+  cov.innerHTML = win ? `<b>Coverage.</b> Claude Code deletes transcripts older than its retention window, so Claude transcripts on ${esc(primary)} cover only a recent window. Its own counter (class B evidence) records ${compact(win.tokens)} tokens across ${Object.keys(win.models).length} models since ${esc((win.firstSessionDate||"").slice(0,10))}, computed ${esc(win.lastComputedDate)}. Codex keeps rollouts indefinitely, so Codex coverage is complete for the scanned profiles.<br><br><b>Replay.</b> Spawned Codex threads carry a copy of their parent's history; the Codex app's own counter includes those copies and reports ${compact(D.inventory.reduce((a,i)=>a+i.roots.filter(r=>r.tool==="codex").reduce((b,r)=>b+(r.sqlite_tokens_used||0),0),0))} tokens for these profiles. De-duplicated, the same rollouts hold ${compact((bt.codex||{}).total)} tokens of actual calls; the figures on this page are the de-duplicated ones.` : "";
 })();
 
 // validation, concentration, distributions
 (function(){
-  const AN = D.analysis; if (!AN) return;
-  const V = AN.validation||{};
-  let t = `<table><tr><th>Host</th><th class="n">Threads</th><th class="n">Within 2%</th><th class="n">Within 10%</th><th class="n">Rollout sum</th><th class="n">SQLite sum</th><th class="n">Ratio</th></tr>`;
-  Object.entries(V).forEach(([h,v])=>{ if (v.error) { t += `<tr><td class="mono">${esc(h)}</td><td colspan="6">${esc(v.error)}</td></tr>`; return; }
-    t += `<tr><td class="mono">${esc(h)}</td><td class="n">${fmt(v.sqlite_threads_with_tokens)}</td><td class="n">${(100*v.within_2pct/v.sqlite_threads_with_tokens).toFixed(1)}%</td><td class="n">${(100*v.within_10pct/v.sqlite_threads_with_tokens).toFixed(1)}%</td><td class="n">${compact(v.rollout_sum_same_threads)}</td><td class="n">${compact(v.sqlite_sum)}</td><td class="n">${(v.rollout_sum_same_threads/v.sqlite_sum).toFixed(3)}</td></tr>`; });
-  t += `</table><p style="font-size:12px;color:var(--ink-3);margin:8px 0 0">Where SQLite exceeds the rollout on a spawned thread it has counted the replayed parent history this compile removes; where the rollout exceeds SQLite the thread outlived SQLite's counter across compactions. Rollout-derived figures are used throughout.</p>`;
-  document.getElementById("validation").innerHTML = t;
-  const C = AN.concentration||{};
-  let u = `<table><tr><th>Tool</th><th class="n">Sessions</th><th class="n">Top 1%</th><th class="n">Top 10%</th><th class="n">Largest</th></tr>`;
-  Object.entries(C).forEach(([tool,c])=>{ u += `<tr><td><span class="sw" style="background:${col(tool)}"></span>${tname(tool)}</td><td class="n">${fmt(c.sessions)}</td><td class="n">${(100*c.top1pct_share).toFixed(1)}%</td><td class="n">${(100*c.top10pct_share).toFixed(1)}%</td><td class="n">${(100*c.top_session_share).toFixed(1)}%</td></tr>`; });
-  document.getElementById("concentration").innerHTML = u + "</table>";
-  const Dd = AN.distributions||{}, Sd = AN.session_distributions||{};
-  let w = `<table><tr><th>Tool</th><th class="n">Calls</th><th class="n">Prompt p50</th><th class="n">p90</th><th class="n">p99</th><th class="n">Output p50</th><th class="n">p90</th><th class="n">p99</th></tr>`;
-  order.forEach(tool=>{ const d = Dd[tool]; if (!d||!d.prompt_tokens_per_call.n) return; const pc=d.prompt_tokens_per_call, oc=d.output_tokens_per_call;
-    w += `<tr><td><span class="sw" style="background:${col(tool)}"></span>${tname(tool)}</td><td class="n">${fmt(pc.n)}</td><td class="n">${compact(pc.p50)}</td><td class="n">${compact(pc.p90)}</td><td class="n">${compact(pc.p99)}</td><td class="n">${compact(oc.p50)}</td><td class="n">${compact(oc.p90)}</td><td class="n">${compact(oc.p99)}</td></tr>`; });
-  w += `</table><table style="margin-top:12px"><tr><th>Tool</th><th class="n">Sessions</th><th class="n">Calls p50</th><th class="n">p90</th><th class="n">Tokens p50</th><th class="n">p90</th><th class="n">Span p50</th><th class="n">p90</th><th class="n">max</th></tr>`;
-  order.forEach(tool=>{ const sd = Sd[tool]; if (!sd||!sd.total||!sd.total.n) return; const hh = sd.hours&&sd.hours.n? sd.hours : null;
-    w += `<tr><td><span class="sw" style="background:${col(tool)}"></span>${tname(tool)}</td><td class="n">${fmt(sd.total.n)}</td><td class="n">${fmt(Math.round(sd.calls.p50))}</td><td class="n">${fmt(Math.round(sd.calls.p90))}</td><td class="n">${compact(sd.total.p50)}</td><td class="n">${compact(sd.total.p90)}</td><td class="n">${hh?hh.p50.toFixed(1)+" h":"–"}</td><td class="n">${hh?hh.p90.toFixed(1)+" h":"–"}</td><td class="n">${hh?Math.round(hh.max)+" h":"–"}</td></tr>`; });
-  document.getElementById("dist").innerHTML = w + "</table>";
+  const AN = D.analysis;
+  if (!AN) return;
+  function tableHead(first, columns, spaceBefore = false) {
+    const labels = columns.map(label => '<th class="n">' + esc(label) + '</th>').join("");
+    const table = spaceBefore ? '<table style="margin-top:12px">' : '<table>';
+    return table + '<tr><th>' + esc(first) + '</th>' + labels + '</tr>';
+  }
+  function metricRow(label, values, host = false) {
+    const cells = values.map(value => '<td class="n">' + esc(value) + '</td>').join("");
+    const first = host ? '<td class="mono">' + esc(label) : '<td>' + toolLabel(label);
+    return "<tr>" + first + "</td>" + cells + "</tr>";
+  }
+  function toolLabel(tool) {
+    return '<span class="sw" style="background:' + col(tool) + '"></span>' + tname(tool);
+  }
+  const percent = fraction => (100 * fraction).toFixed(1) + "%";
+  const validation = Object.entries(AN.validation||{}).map(([host,v])=>{
+    if (v.error) return '<tr><td class="mono">' + esc(host) + '</td><td colspan="6">' + esc(v.error) + '</td></tr>';
+    return metricRow(host, [
+      fmt(v.sqlite_threads_with_tokens), percent(v.within_2pct/v.sqlite_threads_with_tokens),
+      percent(v.within_10pct/v.sqlite_threads_with_tokens), compact(v.rollout_sum_same_threads),
+      compact(v.sqlite_sum), (v.rollout_sum_same_threads/v.sqlite_sum).toFixed(3)
+    ], true);
+  });
+  document.getElementById("validation").innerHTML =
+    tableHead("Host", ["Threads", "Within 2%", "Within 10%", "Rollout sum", "SQLite sum", "Ratio"]) +
+    validation.join("") + '</table><p style="font-size:12px;color:var(--ink-3);margin:8px 0 0">' +
+    "A higher SQLite total can include replayed parent history. A higher rollout total can reflect compactions. " +
+    "All figures here use rollout totals.</p>";
+  const concentration = Object.entries(AN.concentration||{}).map(([tool,c])=>
+    metricRow(tool, [fmt(c.sessions), percent(c.top1pct_share), percent(c.top10pct_share), percent(c.top_session_share)]));
+  document.getElementById("concentration").innerHTML =
+    tableHead("Tool", ["Sessions", "Top 1%", "Top 10%", "Largest"]) + concentration.join("") + "</table>";
+
+  const calls = [], sessions = [];
+  order.forEach(tool=>{
+    const d = (AN.distributions||{})[tool];
+    if (d && d.prompt_tokens_per_call.n) {
+      const pc = d.prompt_tokens_per_call, oc = d.output_tokens_per_call;
+      calls.push(metricRow(tool, [
+        fmt(pc.n), compact(pc.p50), compact(pc.p90), compact(pc.p99), compact(oc.p50), compact(oc.p90), compact(oc.p99)
+      ]));
+    }
+    const sd = (AN.session_distributions||{})[tool];
+    if (sd && sd.total && sd.total.n) {
+      const hh = sd.hours && sd.hours.n ? sd.hours : null;
+      sessions.push(metricRow(tool, [
+        fmt(sd.total.n), fmt(Math.round(sd.calls.p50)), fmt(Math.round(sd.calls.p90)), compact(sd.total.p50), compact(sd.total.p90),
+        hh ? hh.p50.toFixed(1)+" h" : "–", hh ? hh.p90.toFixed(1)+" h" : "–", hh ? Math.round(hh.max)+" h" : "–"
+      ]));
+    }
+  });
+  document.getElementById("dist").innerHTML =
+    tableHead("Tool", ["Calls", "Prompt p50", "p90", "p99", "Output p50", "p90", "p99"]) +
+    calls.join("") + "</table>" +
+    tableHead("Tool", ["Sessions", "Calls p50", "p90", "Tokens p50", "p90", "Span p50", "p90", "max"], true) +
+    sessions.join("") + "</table>";
 })();
 
 // weekday x hour heatmap
@@ -627,7 +640,8 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   cal.style.width = (weeks*15)+"px";
   cal.addEventListener("mousemove", e=>{ const t = e.target; if (t.dataset && t.dataset.k) showTip(e, `<b>${t.dataset.k}</b><br>${fmt(+t.dataset.v)} tokens · ${fmt(+t.dataset.c)} calls${t.dataset.tools?"<br>"+t.dataset.tools:""}`); else hideTip(); });
   cal.addEventListener("mouseleave", hideTip);
-  document.getElementById("calscale").innerHTML = `less ` + seq.map(c=>`<i style="background:${c}"></i>`).join("") + ` more · breaks at ${th.map(compact).join(" / ")}`;
+  const scale = seq.map(c=>`<i style="background:${c}"></i>`).join("");
+  document.getElementById("calscale").innerHTML = `less ${scale} more · breaks at ${th.map(compact).join(" / ")}`;
 })();
 
 // by model
@@ -672,16 +686,16 @@ function niceStep(x){ const p = Math.pow(10, Math.floor(Math.log10(x))); const f
   t += `</table>`;
   const foot = D.inventory.map(i=>`<span class="chip">${esc(i.host)}: ${fmt(i.files)} files · ${(i.bytes/1e9).toFixed(1)} GB · ${fmt(i.lines)} lines · ${i.seconds}s</span>`).join(" ");
   document.getElementById("inventory").innerHTML = t + `<div class="hosts" style="justify-content:flex-start;margin-top:10px">${foot}</div>`;
-  document.getElementById("caveat").innerHTML = `${D.config&&D.config.excluded_note ? esc(D.config.excluded_note)+"<br><br>" : ""}<b>Pricing assumptions.</b> ${Object.entries(C.assumed_models||{}).map(([k,v])=>`<span class="mono">${esc(k)}</span>: ${esc(v)}`).join("; ")||"none"}. Subscriptions are counted only in months the account was used; plans and prices are in accounts.json, rates in pricing.json.`;
+  document.getElementById("caveat").innerHTML = (D.config&&D.config.excluded_note ? esc(D.config.excluded_note)+"<br><br>" : "") + `<b>Pricing assumptions.</b> ${Object.entries(C.assumed_models||{}).map(([k,v])=>`<span class="mono">${esc(k)}</span>: ${esc(v)}`).join("; ")||"none"}. Subscriptions are counted only in months the account was used; plans and prices are in accounts.json, rates in pricing.json.`;
 })();
 </script>
 """
 html = html.replace("__DATA__", payload)
-_style, _header, _footer, _link = brand_blocks(CFG, os.path.dirname(os.path.abspath(sys.argv[3])) if len(sys.argv) > 3 else None)
+_style, _header, _footer, _link = brand_blocks(CFG, os.path.dirname(os.path.abspath(args.config)) if args.config else None)
 html = html.replace("__BRAND_STYLE__", _link + _style).replace("__BRAND_HEADER__", _header).replace("__BRAND_FOOTER__", _footer).replace("__THEMEBAR__", THEMEBAR_HTML)
 html = html.replace("__THEME_DEFAULT__", str(CFG.get("theme_default") or "system") if str(CFG.get("theme_default") or "system") in ("light", "dark", "system") else "system")
 html = html.replace("__PAGE_TITLE__", _html.escape(str(CFG.get("dashboard_title") or "Agent Token Ledger"), quote=True))
 safety.private_dir(os.path.dirname(os.path.abspath(dst)) or ".")
 with safety.private_open(dst, "w") as fh:
     fh.write(html)
-print("wrote", dst, len(html) // 1024, "KB")
+print("wrote", dst, os.path.getsize(dst), "bytes")

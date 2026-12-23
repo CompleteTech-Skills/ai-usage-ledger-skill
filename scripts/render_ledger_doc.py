@@ -25,9 +25,13 @@ from datetime import date
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 CATALOG = os.path.join(ROOT, "references", "ledger-document-catalog.md")
-INDEX = os.path.join(ROOT, "references", "template-index.json")
+INDEX = os.path.join(ROOT, "assets", "template-index.json")
 sys.path.insert(0, HERE)
 import safety  # noqa: E402
+from build_report import COMPACT_UNITS, RANKED_ROW_LIMIT  # noqa: E402
+
+FORECAST_MONTHS = 12
+USD_ROUND_TO_DOLLAR = 1_000
 
 
 # --------------------------------------------------------------------------- catalog
@@ -62,16 +66,16 @@ def fmt_int(n):
 
 def fmt_usd(x):
     x = float(x or 0)
-    return "$%s" % ("{:,.2f}".format(x) if abs(x) < 1000 else "{:,.0f}".format(x))
+    return "$%s" % ("{:,.2f}".format(x) if abs(x) < USD_ROUND_TO_DOLLAR else "{:,.0f}".format(x))
 
 
 def fmt_pct(x):
-    return "%.1f%%" % (100 * float(x or 0))
+    return "{:.1%}".format(float(x or 0))
 
 
 def compact(n):
     n = float(n or 0)
-    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+    for div, suf in COMPACT_UNITS:
         if abs(n) >= div:
             return ("%.2f" % (n / div)).rstrip("0").rstrip(".") + suf
     return fmt_int(n)
@@ -179,8 +183,8 @@ def placeholders(S, A, brand, var, config=None):
         P["run_rate_monthly_tokens"] = fmt_int(total / n)
         rr_usd = float(T.get("api_cost_usd") or 0) / n
         P["run_rate_monthly_usd"] = fmt_usd(rr_usd)
-        P["projected_12mo_api_usd"] = fmt_usd(rr_usd * 12)
-        P["projected_12mo_subscription_usd"] = fmt_usd(12 * sum(v.get("subscription_usd", 0) / max(v.get("months", 1), 1) for v in sub_tot.values() if v.get("subscription_usd")))
+        P["projected_12mo_api_usd"] = fmt_usd(rr_usd * FORECAST_MONTHS)
+        P["projected_12mo_subscription_usd"] = fmt_usd(FORECAST_MONTHS * sum(v.get("subscription_usd", 0) / max(v.get("months", 1), 1) for v in sub_tot.values() if v.get("subscription_usd")))
     assumed = (S.get("costs") or {}).get("assumed_models") or {}
     P["assumed_models"] = ", ".join("%s (%s)" % (k, v) for k, v in assumed.items()) or "none"
     excluded = (config or {}).get("excluded_sources") or []
@@ -196,10 +200,10 @@ def placeholders(S, A, brand, var, config=None):
                               [[m, fmt_int(by_month[m]["calls"]), fmt_int(by_month[m]["total"]), fmt_usd(by_month[m]["api"]), fmt_usd(by_month[m]["nocache"]), fmt_usd(by_month[m]["save"])] for m in months],
                               ["---", "---:", "---:", "---:", "---:", "---:"])
     P["models_table"] = table(["Tool", "Model", "Calls", "Tokens", "Share", "API-equivalent"],
-                              [[r["tool"], r["model"], fmt_int(r["calls"]), fmt_int(r["total"]), fmt_pct(r["total"] / total), fmt_usd(r["api_cost_usd"])] for r in models[:25]],
+                              [[r["tool"], r["model"], fmt_int(r["calls"]), fmt_int(r["total"]), fmt_pct(r["total"] / total), fmt_usd(r["api_cost_usd"])] for r in models[:RANKED_ROW_LIMIT]],
                               ["---", "---", "---:", "---:", "---:", "---:"])
     P["projects_table"] = table(["Project (directory)", "Tool", "Calls", "Sessions", "Tokens", "Share", "API-equivalent"],
-                                [[tail(r["cwd"]), r["tool"], fmt_int(r["calls"]), fmt_int(r.get("sessions", 0)), fmt_int(r["total"]), fmt_pct(r["total"] / total), fmt_usd(r["api_cost_usd"])] for r in projects[:25]],
+                                [[tail(r["cwd"]), r["tool"], fmt_int(r["calls"]), fmt_int(r.get("sessions", 0)), fmt_int(r["total"]), fmt_pct(r["total"] / total), fmt_usd(r["api_cost_usd"])] for r in projects[:RANKED_ROW_LIMIT]],
                                 ["---", "---", "---:", "---:", "---:", "---:", "---:"])
     reg = acc.get("registry") or {}
     P["accounts_table"] = table(["Account", "Plan", "Calls", "Tokens", "API-equivalent", "Cache savings"],
@@ -269,10 +273,8 @@ def md_to_html(md):
             out.append("<blockquote>%s</blockquote>" % inline_html(blk[1]))
         elif k == "ul":
             out.append("<ul>" + "".join("<li>%s</li>" % inline_html(x) for x in blk[1]) + "</ul>")
-        elif k == "table":
+        elif k == "table" and blk[1]:
             rows = blk[1]
-            if not rows:
-                continue
             ncol = max(len(r) for r in rows)
             numeric = [all(re.fullmatch(r"[\s$€£%+\-.,0-9×x]*", (r[c] if c < len(r) else "")) for r in rows[1:]) for c in range(ncol)]
             h = "<tr>" + "".join("<th>%s</th>" % inline_html(c) for c in rows[0]) + "</tr>"
@@ -334,7 +336,7 @@ def logo_uri(path):
 def build_html(md, brand, title, doc_type, theme_default="system"):
     logo = logo_uri(brand.get("logo"))
     band = '<div class="band">%s<div><div class="eyebrow">%s</div><div>%s</div></div><div class="doctype">%s</div></div>' % (
-        ('<img src="%s" alt="%s logo">' % (logo, html.escape(brand.get("name") or ""))) if logo else "", html.escape(brand.get("eyebrow") or ""), html.escape(brand.get("tagline") or brand.get("name") or ""), html.escape(doc_type))
+        ('<img src="%s" alt="%s logo">' % (html.escape(logo, quote=True), html.escape(brand.get("name") or ""))) if logo else "", html.escape(brand.get("eyebrow") or ""), html.escape(brand.get("tagline") or brand.get("name") or ""), html.escape(doc_type))
     foot = '<div class="foot">%s</div>' % html.escape(brand.get("footer") or brand.get("contact") or "")
     themebar = '<div class="themebar" role="group" aria-label="Colour theme"><button type="button" data-t="light">Light</button><button type="button" data-t="system" class="on">System</button><button type="button" data-t="dark">Dark</button></div>'
     import safety

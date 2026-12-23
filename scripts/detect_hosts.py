@@ -5,25 +5,28 @@ detect_hosts.py - find every AI coding-agent log root and account on this machin
     python3 detect_hosts.py                 # human-readable summary
     python3 detect_hosts.py --json          # manifest hosts + draft accounts + notes as JSON
     python3 detect_hosts.py --all-profiles  # also look at other user profiles and other drives
-    python3 detect_hosts.py --no-wsl        # skip WSL distro probing on Windows
+    python3 detect_hosts.py --wsl           # opt into WSL distro probing on Windows
 
 Knows the default directories and environment overrides for the tools in references/harness-catalog.md
 on Windows, macOS, Linux and WSL, including VS Code / Cursor / VSCodium global storage for the Cline
 family. Emits host entries in the manifest schema consumed by run_pipeline.py and a draft accounts.json
-from the credential files it can read (identity claims only; tokens are never printed or stored).
+using host placeholders or a separately prepared account labels file. No login files are read.
 
 Standard library only.
 """
-import goose_usage
 import argparse
-import base64
 import glob
 import json
 import os
 import platform
 import posixpath
+import re
+import stat
 import subprocess
 import sys
+
+import goose_usage
+import safety
 
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
@@ -87,8 +90,9 @@ def detect_roots(home, prefix="", use_env=False):
             h.setdefault(key, []).append(path)
             found.append("%s: %s" % (label, path))
 
+    goose_env = {k: os.getenv(k, "") for k in ("GOOSE_PATH_ROOT", "APPDATA", "XDG_DATA_HOME")} if use_env else {}
     for path in goose_usage.candidate_roots(home, "linux" if prefix else ("win32" if IS_WIN else "darwin" if IS_MAC else "linux"),
-                                            dict(os.environ) if use_env else {},
+                                            goose_env,
                                             roaming=goose_usage.windows_roaming_dir() if IS_WIN and use_env and not prefix else None):
         add("goose_roots", prefix + path if prefix else path, "Goose sessions (native usage)")
 
@@ -189,7 +193,7 @@ def wsl_distros():
     if not IS_WIN:
         return []
     try:
-        out = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=20).stdout
+        out = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, timeout=safety.INVENTORY_TIMEOUT_SECONDS).stdout
     except Exception:
         return []
     names = [n.strip() for n in out.decode("utf-16-le", "ignore").replace("\x00", "").splitlines() if n.strip()]
@@ -226,7 +230,7 @@ def _root_identities(h):
     return ids
 
 
-def detect_hosts(all_profiles=False, probe_wsl=True):
+def detect_hosts(all_profiles=False, probe_wsl=False):
     hosts, notes = [], []
     seen = set()
     name = platform.node().lower().replace(" ", "-") or "local"
@@ -268,120 +272,105 @@ def detect_hosts(all_profiles=False, probe_wsl=True):
 
 
 # ----------------------------------------------------------------------------
-# accounts from credential files (claims only)
+# Operator-supplied labels. Consumer login files are never an account source.
 # ----------------------------------------------------------------------------
 
-def jwt_claims(tok):
+CLAIMS_BYTE_LIMIT = 1024 * 1024
+CLAIM_FIELDS = {"host", "tool", "account", "plan", "monthly_usd", "billing"}
+ACCOUNT_TYPES = {
+    "codex": ("codex_roots", "codex", "openai", "Codex"),
+    "claude-code": ("claude_roots", "claude", "anthropic", "Claude Code"),
+}
+
+
+def _unique_fields(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("Duplicate field in account claims")
+        result[name] = value
+    return result
+
+
+def _read_claims(path, identifiable):
+    """An explicitly selected, small, private data file. Reject aliases before reading."""
+    path = os.path.abspath(os.fspath(path))
+    if not path.endswith(".claims.json") or safety.is_credential_file(path, allow_claims=True):
+        raise ValueError("Use a separate *.claims.json file for account labels")
+    if path.startswith(("//", "\\\\")) or not path.isprintable():
+        raise ValueError("Account claims require a local path without control characters")
     try:
-        p = tok.split(".")[1]
-        p += "=" * (-len(p) % 4)
-        return json.loads(base64.urlsafe_b64decode(p))
-    except Exception:
-        return {}
-
-
-CREDENTIAL_FILES = ("auth.json (Codex): chatgpt_account_id prefix, chatgpt_plan_type, last_refresh; with --identifiable also e-mail and organisation titles",
-                    ".claude.json (Claude Code): organizationRateLimitTier, organizationType; with --identifiable also the e-mail",
-                    ".claude/.credentials.json (Claude Code): subscriptionType only")
-
-
-def credential_warning(paths, identifiable):
-    """Say what is about to be read and what will be kept, before any credential file is opened."""
-    sys.stderr.write("Reading credential files to label accounts (%s). Tokens and keys are never kept or shown.\n" % ("identifiable: e-mails and organisation names retained" if identifiable else "minimised: pseudonymous account ids and plan types only"))
-    for line in CREDENTIAL_FILES:
-        sys.stderr.write("  %s\n" % line)
-    for p in paths:
-        sys.stderr.write("  file: %s\n" % p)
-
-
-def read_codex_account(codex_root, identifiable=False):
-    """Extract only the claims needed for attribution and pricing from Codex's auth.json.
-
-    Kept: an 8-character prefix of the ChatGPT account id (pseudonymous), the plan type, the refresh time.
-    Kept only with identifiable=True: e-mail and organisation titles. Tokens and API keys are never retained."""
-    p = os.path.join(codex_root, "auth.json")
-    if not os.path.isfile(p):
-        return None
+        before = os.lstat(path)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError("Account claims require a regular file without links")
+        if os.name == "posix" and (before.st_uid != os.geteuid() or before.st_mode & (stat.S_IRWXG | stat.S_IRWXO)):
+            raise ValueError("Account claims must be owner-only (chmod 600)")
+        sys.stderr.write("Reading account claims from %s (%s). Only supply labels and prices, never keys or tokens.\n"
+                         % (path, "identifiable" if identifiable else "minimised"))
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        with os.fdopen(os.open(path, flags), "rb") as fh:
+            if not os.path.samestat(before, os.fstat(fh.fileno())):
+                raise ValueError("Account claims file changed while opening")
+            raw = fh.read(CLAIMS_BYTE_LIMIT + 1)
+    except OSError:
+        raise ValueError("Cannot open account claims file") from None
+    if len(raw) > CLAIMS_BYTE_LIMIT:
+        raise ValueError("Account claims file exceeds 1 MiB")
     try:
-        with open(p, encoding="utf-8", errors="replace") as fh:
-            d = json.load(fh)
-    except Exception:
-        return None
-    tokens = d.get("tokens") or {}
-    claims = jwt_claims(tokens.get("id_token") or tokens.get("access_token") or "")
-    has_api_key = bool(d.get("OPENAI_API_KEY"))
-    last_refresh = d.get("last_refresh")
-    del d, tokens  # drop the credential object as soon as the claims are out
-    auth = claims.get("https://api.openai.com/auth", {}) or {}
-    prof = claims.get("https://api.openai.com/profile", {}) or {}
-    acct = (auth.get("chatgpt_account_id") or "")[:8]
-    plan = auth.get("chatgpt_plan_type")
-    email = (prof.get("email") or claims.get("email")) if identifiable else None
-    orgs = [o.get("title") for o in auth.get("organizations", []) if isinstance(o, dict)] if identifiable else []
-    del claims, auth, prof
-    if not acct and not has_api_key:
-        return None
-    return {"id": "codex:%s" % (acct or "api-key"), "provider": "openai", "label": email or ("API key" if has_api_key and not acct else "ChatGPT account %s" % acct),
-            "emails": [email] if email else [], "chatgpt_account_id_prefix": acct, "orgs": orgs, "plan_type": plan,
-            "plan": {"pro": "ChatGPT Pro", "plus": "ChatGPT Plus", "team": "ChatGPT Team", "business": "ChatGPT Business", "enterprise": "ChatGPT Enterprise"}.get(plan, "usage-based (API key)" if has_api_key and not plan else (plan or "unknown")),
-            "monthly_usd": {"pro": 200, "plus": 20, "team": 30, "business": 30}.get(plan, 0),
-            "evidence": ("%s (last_refresh %s)" % (p, last_refresh)) if identifiable else ("auth.json on this host (last_refresh %s)" % last_refresh)}
+        rows = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid account claims JSON or duplicate field") from None
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("Expected a nonempty JSON array of account labels")
+    return rows
 
 
-def read_claude_account(home, identifiable=False):
-    """Extract the plan tier from Claude Code's account files; the e-mail is kept only with identifiable=True,
-    otherwise the account is keyed by a short hash of it (stable, pseudonymous)."""
-    import hashlib
-    for p in (os.path.join(home, ".claude.json"),):
-        if not os.path.isfile(p):
-            continue
-        try:
-            with open(p, encoding="utf-8", errors="replace") as fh:
-                d = json.load(fh)
-        except Exception:
-            continue
-        oa = d.get("oauthAccount") or {}
-        del d
-        email = oa.get("emailAddress")
-        if not email:
-            continue
-        tier = oa.get("organizationRateLimitTier") or ""
-        org_type = oa.get("organizationType")
-        del oa
-        cred = os.path.join(home, ".claude", ".credentials.json")
-        sub = None
-        if os.path.isfile(cred):
-            try:
-                with open(cred, encoding="utf-8", errors="replace") as fh:
-                    sub = (json.load(fh).get("claudeAiOauth") or {}).get("subscriptionType")
-            except Exception:
-                pass
-        plan = {"max_20x": "Claude Max 20x", "max_5x": "Claude Max 5x"}.get("max_20x" if "20x" in tier else "max_5x" if "5x" in tier else "", {"max": "Claude Max", "pro": "Claude Pro"}.get(sub or "", "Claude (tier unknown)"))
-        monthly = 200 if "20x" in tier else 100 if "5x" in tier else 20 if sub == "pro" else 0
-        pseudo = hashlib.sha256(email.lower().encode("utf-8")).hexdigest()[:8]
-        key = ("claude:%s" % email.lower().replace("@", "-at-").replace(".", "-")) if identifiable else ("claude:%s" % pseudo)
-        return {"id": key, "provider": "anthropic", "label": email if identifiable else "Claude account %s" % pseudo, "emails": [email] if identifiable else [], "plan": plan, "monthly_usd": monthly,
-                "evidence": ("%s oauthAccount (%s, %s)" % (p, org_type, tier)) if identifiable else (".claude.json on this host (%s, %s)" % (org_type, tier))}
-    return None
+def _label(value):
+    return isinstance(value, str) and value.strip() == value and value.isprintable() and bool(value)
 
 
-def draft_accounts(hosts, read_credentials=False, identifiable=False, warn=True):
-    """Draft accounts.json.
+def _validated_claim(row, identifiable):
+    """Use only explicit fields. Never echo malformed input, even on a schema error."""
+    if not isinstance(row, dict) or not CLAIM_FIELDS <= row.keys() <= CLAIM_FIELDS | {"email", "orgs"}:
+        raise ValueError("Use only the fields in the account claims schema")
+    if not all(_label(row[k]) for k in ("host", "tool", "account", "plan", "billing")):
+        raise ValueError("Invalid account label")
+    if row["tool"] not in ACCOUNT_TYPES or row["billing"] not in ("subscription", "usage-based", "unknown"):
+        raise ValueError("Unsupported account tool or billing class")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", row["account"]) or "@" in row["plan"]:
+        raise ValueError("Use a pseudonym and a non-identifying plan name")
+    monthly = row["monthly_usd"]
+    if type(monthly) not in (int, float) or not 0 <= monthly <= sys.float_info.max:
+        raise ValueError("Account monthly_usd must be a finite nonnegative number")
+    email, orgs = row.get("email"), row.get("orgs", [])
+    if "email" in row and (not _label(email) or not re.fullmatch(r"[^\s@]+@[^\s@]+", email)):
+        raise ValueError("Invalid account email")
+    if not isinstance(orgs, list) or not all(_label(org) for org in orgs):
+        raise ValueError("Account orgs must be a list of organization names")
+    _, prefix, provider, label = ACCOUNT_TYPES[row["tool"]]
+    key = prefix + ":" + row["account"]
+    return key, {"provider": provider, "label": email if identifiable and email else label + " account " + row["account"],
+                 "plan": row["plan"], "monthly_usd": monthly, "emails": [email] if identifiable and email else [],
+                 "orgs": orgs if identifiable else [], "evidence": "operator-supplied account label"}
 
-    read_credentials=False (the default): no credential file is opened; each host gets one placeholder account per
-    tool ("codex login on <host>") with an unknown plan for the operator to fill in.
-    read_credentials=True: auth.json / .claude.json are read for the account id prefix and plan type (a warning
-    names the files first); e-mails and organisation titles are kept only with identifiable=True."""
+
+def _claim_map(hosts, path, identifiable):
+    claims = {}
+    known = {(h["name"], tool) for h in hosts for tool, (roots, *_) in ACCOUNT_TYPES.items() if h.get(roots)}
+    for row in _read_claims(path, identifiable):
+        key, metadata = _validated_claim(row, identifiable)
+        target = (row["host"], row["tool"])
+        if target not in known or target in claims or key == "codex:usage-based":
+            raise ValueError("Unknown or duplicate host/tool pair or reserved account name in claims")
+        claims[target] = key, metadata, row["billing"]
+    return claims
+
+
+def draft_accounts(hosts, claims_path=None, identifiable=False):
+    """Use host placeholders unless the operator supplies reviewed account labels."""
     registry, rules = {}, []
-    if read_credentials and warn:
-        paths = []
-        for h in hosts:
-            pref = h.get("share_fallback", "") if h.get("kind") == "wsl" else ""
-            paths += [os.path.join(pref + r if pref else r, "auth.json") for r in h.get("codex_roots", [])]
-            paths += [os.path.join(os.path.dirname(pref + r if pref else r), ".claude.json") for r in h.get("claude_roots", [])]
-        credential_warning([p for p in paths if os.path.isfile(p)], identifiable)
+    claims = _claim_map(hosts, claims_path, identifiable) if claims_path else {}
     for h in hosts:
-        pref = h.get("share_fallback", "") if h.get("kind") == "wsl" else ""
         if h.get("goose_roots"):
             key = "goose:%s" % h["name"]
             registry.setdefault(key, {"provider": "mixed", "label": "Goose usage on %s" % h["name"],
@@ -389,28 +378,23 @@ def draft_accounts(hosts, read_credentials=False, identifiable=False, warn=True)
                                       "evidence": "host placeholder; no Goose credential file was read"})
             rules.append({"when": {"tool": "goose", "host": h["name"]}, "account": key, "billing": "unknown", "confidence": "low",
                           "why": "host placeholder only; provider switching and billing are not inferred from current configuration"})
-        for root in h.get("codex_roots", []):
-            a = read_codex_account(pref + root if pref else root, identifiable) if read_credentials else None
-            if a:
-                registry.setdefault(a["id"], {k: v for k, v in a.items() if k != "id"})
-                rules.append({"when": {"tool": "codex", "host": h["name"]}, "account": a["id"], "billing": "subscription" if a["monthly_usd"] else "usage-based", "confidence": "medium",
-                              "why": "current login in %s; assumed for the host's whole history" % (root + "/auth.json")})
-            elif not read_credentials:
-                key = "codex:%s" % h["name"]
-                registry.setdefault(key, {"provider": "openai", "label": "Codex login on %s" % h["name"], "plan": "unknown (set the plan and monthly_usd, or re-run init with accounts.from_credentials=y)", "monthly_usd": 0,
-                                          "evidence": "placeholder; credential files were not read"})
-                rules.append({"when": {"tool": "codex", "host": h["name"]}, "account": key, "billing": "unknown", "confidence": "low", "why": "placeholder per host; credential files were not read, so the billing is unknown until the plan is filled in"})
-        for root in h.get("claude_roots", []):
-            home = os.path.dirname(pref + root if pref else root)
-            a = read_claude_account(home, identifiable) if read_credentials else None
-            if a:
-                registry.setdefault(a["id"], {k: v for k, v in a.items() if k != "id"})
-                rules.append({"when": {"tool": "claude-code", "host": h["name"]}, "account": a["id"], "billing": "subscription", "confidence": "high", "why": ".claude.json oauthAccount on that host"})
-            elif not read_credentials:
-                key = "claude:%s" % h["name"]
-                registry.setdefault(key, {"provider": "anthropic", "label": "Claude Code login on %s" % h["name"], "plan": "unknown (set the plan and monthly_usd, or re-run init with accounts.from_credentials=y)", "monthly_usd": 0,
-                                          "evidence": "placeholder; credential files were not read"})
-                rules.append({"when": {"tool": "claude-code", "host": h["name"]}, "account": key, "billing": "unknown", "confidence": "low", "why": "placeholder per host; credential files were not read, so the billing is unknown until the plan is filled in"})
+        for tool, (roots, prefix, provider, label) in ACCOUNT_TYPES.items():
+            if not h.get(roots):
+                continue
+            claim = claims.get((h["name"], tool))
+            if claim:
+                key, metadata, billing = claim
+                why = "operator label assumed for this host's history; review account changes over time"
+            else:
+                key, billing = prefix + ":" + h["name"], "unknown"
+                metadata = {"provider": provider, "label": label + " login on " + h["name"],
+                            "plan": "unknown (review accounts.json)", "monthly_usd": 0,
+                            "evidence": "placeholder; credential files were not read"}
+                why = "host placeholder only; review account and billing before use"
+            if registry.setdefault(key, metadata) != metadata:
+                raise ValueError("Conflicting labels for the same account")
+            rules.append({"when": {"tool": tool, "host": h["name"]}, "account": key, "billing": billing,
+                          "confidence": "medium" if claim else "low", "why": why})
     rules.insert(0, {"when": {"tool": "codex", "plan": "self_serve_business_usage_based"}, "account": "codex:usage-based", "billing": "usage-based", "confidence": "high",
                      "why": "the call itself is stamped usage-based; assign it to the right org in this file if you know it"})
     registry.setdefault("codex:usage-based", {"provider": "openai", "label": "Codex usage-based org", "plan": "usage-based", "monthly_usd": 0, "evidence": "rate_limits.plan_type on the calls"})
@@ -422,22 +406,31 @@ def draft_accounts(hosts, read_credentials=False, identifiable=False, warn=True)
         rules.append({"when": {"tool": tool}, "account": acct, "billing": "usage-based", "confidence": "medium", "why": "tool default"})
     # no catch-all rule: a call that matches nothing is reported as `unattributed` (billing unknown) by compile_ai_logs.assign_account
     # rather than silently charged to a real account; the dashboard and study show the count so the operator can add a rule.
-    src = ("credential files (identity claims only%s)" % (", identifiable" if identifiable else ", minimised: no e-mails or organisation names")) if read_credentials else "host names only (no credential file was read)"
+    src = ("operator claims, identifiable" if identifiable else "operator claims, minimised") if claims else "host placeholders"
     return {"_comment": "Drafted by detect_hosts.py from %s. Review labels, prices and rules; first match wins. This file names accounts: it is written owner-only and is not copied into study packages unless package_accounts is true." % src,
-            "_sensitivity": "account metadata" if read_credentials else "placeholders",
-            "_source": ("credential files, identifiable" if identifiable else "credential files, minimised") if read_credentials else "host placeholders", "accounts": registry, "rules": rules}
+            "_sensitivity": "account metadata" if claims else "placeholders",
+            "_source": src, "accounts": registry, "rules": rules}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--all-profiles", action="store_true", help="also scan other user profiles and other drives")
-    ap.add_argument("--no-wsl", action="store_true")
-    ap.add_argument("--read-credentials", action="store_true", help="read auth.json / .claude.json for account id prefixes and plan types (a warning lists the files first)")
-    ap.add_argument("--identifiable", action="store_true", help="with --read-credentials: also keep e-mails and organisation titles")
+    wsl = ap.add_mutually_exclusive_group()
+    wsl.add_argument("--wsl", action="store_true", help="also probe authorized WSL profiles on Windows")
+    wsl.add_argument("--no-wsl", action="store_false", dest="wsl", help="skip WSL probing (default)")
+    ap.set_defaults(wsl=False)
+    ap.add_argument("--read-credentials", action="store_true", help="retired; supply --claims-path instead")
+    ap.add_argument("--claims-path", help="optional owner-only *.claims.json account labels")
+    ap.add_argument("--identifiable", action="store_true", help="also keep e-mails and organisation titles from the selected labels file")
     a = ap.parse_args()
-    hosts, notes = detect_hosts(all_profiles=a.all_profiles, probe_wsl=not a.no_wsl)
-    accounts = draft_accounts(hosts, read_credentials=a.read_credentials, identifiable=a.identifiable)
+    if a.read_credentials:
+        ap.error("--read-credentials is retired; use --claims-path with account labels or edit accounts.json")
+    hosts, notes = detect_hosts(all_profiles=a.all_profiles, probe_wsl=a.wsl)
+    try:
+        accounts = draft_accounts(hosts, claims_path=a.claims_path, identifiable=a.identifiable)
+    except ValueError as exc:
+        ap.error(str(exc))
     if a.json:
         print(json.dumps({"os": platform.system(), "hosts": hosts, "accounts": accounts, "notes": notes}, indent=2))
         return

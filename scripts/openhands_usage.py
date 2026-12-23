@@ -14,6 +14,7 @@ import hashlib
 import json
 import math
 import os
+import stat
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -21,9 +22,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .safety import is_credential_file
+else:
+    from safety import is_credential_file
+
 TOOL = "openhands-sdk"
 SDK_REVISION = "acca181af1f353975965bcf6486e1d0a58f444c0"
 MAX_INPUT_BYTES = 64 * 1024 * 1024
+MAX_IDENTIFIER_CHARS = 1024
 MAX_TOKENS = (1 << 53) - 1  # Existing stores round-trip counts through float.
 TOKEN_FIELDS = (
     "prompt_tokens", "completion_tokens", "cache_read_tokens",
@@ -47,9 +54,9 @@ def _object(value: Any) -> Mapping[str, Any]:
 
 
 def _label(value: Any) -> str:
-    if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+    if not isinstance(value, str) or not value.strip() or len(value) > MAX_IDENTIFIER_CHARS:
         raise UsageError("invalid_identifier")
-    if any(ord(c) < 32 for c in value):
+    if any(c < " " for c in value):
         raise UsageError("invalid_identifier")
     return value
 
@@ -108,12 +115,24 @@ def _decode(data: bytes | str) -> Mapping[str, Any]:
 
 def load_source(path: Path) -> Mapping[str, Any]:
     """Read only an explicitly selected regular file, with a bounded read."""
-    if not path.is_file():
-        raise UsageError("source_not_file")
     try:
-        with path.open("rb") as stream:
+        if is_credential_file(path):
+            raise UsageError("source_credential_path")
+        resolved = path.resolve()
+        if is_credential_file(resolved):
+            raise UsageError("source_credential_path")
+        before = resolved.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise UsageError("source_not_file")
+        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as stream:
+            after = os.fstat(fd)
+            if after.st_nlink != 1 or not os.path.samestat(before, after):
+                raise UsageError("source_changed")
             return _decode(stream.read(MAX_INPUT_BYTES + 1))
-    except OSError:
+    except FileNotFoundError:
+        raise UsageError("source_not_file") from None
+    except (OSError, RuntimeError):
         raise UsageError("source_unreadable") from None
 
 
@@ -205,7 +224,7 @@ class UsageBatch:
         event = dict(
             tool=TOOL, host=self.host, session=_label(session), model=model,
             request_id=request_id, response_id=response_id, ts=ts,
-            date=ts[:10] if ts else None, input_uncached=prompt-read-write,
+            date=ts.partition("T")[0] if ts else None, input_uncached=prompt-read-write,
             cache_read=read, cache_write=write, output=output, reasoning=reasoning,
             total=prompt+output, src=source if os.path.isabs(source) else None,
             usage_source=source, kind="unknown", entrypoint="openhands-sdk",
@@ -410,9 +429,9 @@ def write_batch(batch: UsageBatch, output_dir: Path | str) -> Path:
     # Materialize before any writes; allow_nan=False defends the output format.
     rows = "".join(json.dumps(e, allow_nan=False) + "\n" for e in batch.events)
     inventory = json.dumps(batch.inventory(), indent=2, allow_nan=False) + "\n"
-    output_dir.mkdir(mode=0o700)  # No recursive discovery/creation; fail if exists.
+    output_dir.mkdir(mode=stat.S_IRWXU)  # No recursive discovery/creation; fail if exists.
     for name, content in (("events.openhands.jsonl", rows), ("openhands-coverage.json", inventory)):
-        fd = os.open(output_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(output_dir / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(content)
             stream.flush()
@@ -441,7 +460,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     convert(load_source(path), conversation_id=args.conversation_id, source=os.path.abspath(path))
                 except UsageError as exc:
-                    if str(exc) == "conflicting_response_usage":
+                    if str(exc) in ("source_credential_path", "conflicting_response_usage"):
                         raise
                     batch.note(str(exc), source=os.path.abspath(path))
         write_batch(batch, args.out_dir)

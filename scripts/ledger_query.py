@@ -25,6 +25,7 @@ import json
 import os
 import sqlite3
 import sys
+from contextlib import closing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -34,30 +35,58 @@ import safety  # noqa: E402
 NUM = ("input_uncached", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "output", "reasoning", "total")
 SUMS = "COUNT(*) AS calls, SUM(input_uncached) AS input_uncached, SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(output) AS output, SUM(reasoning) AS reasoning, SUM(total) AS total, COUNT(DISTINCT session) AS sessions, ROUND(SUM(COALESCE(cost_usd,0)),4) AS logged_cost_usd"
 
+_DEFAULT_LIMIT = 50
+_GROUP_DIGITS_FROM = 10_000
+_MAX_CELL_CHARS = 400
+_MAX_COLUMN_WIDTH = 60
+_ACCOUNT_FIELDS = ("tool", "host", "plan", "cwd", "date")
+_DATE_FIELDS = {"events": "date", "prompts": "substr(ts,1,10)", "sessions": "substr(first_ts,1,10)"}
+
+
+def _aggregate(columns, group_by=None, order_by="total DESC"):
+    """Compile the fixed aggregate presets below. Filters remain placeholders for build_where."""
+    clauses = ["SELECT", columns + ",", SUMS, "FROM events WHERE {where}"]
+    if group_by:
+        clauses.extend(("GROUP BY", group_by, "ORDER BY", order_by))
+    return " ".join(clauses)
+
+
 PRESETS = {
-    "totals": ("Totals for the filtered calls", "SELECT MIN(date) AS first_day, MAX(date) AS last_day, COUNT(DISTINCT date) AS active_days, %s FROM events WHERE {where}" % SUMS),
-    "by-day": ("Per calendar day", "SELECT date, %s FROM events WHERE {where} GROUP BY date ORDER BY date" % SUMS),
-    "by-week": ("Per ISO week", "SELECT strftime('%%Y-W%%W', date) AS week, MIN(date) AS from_day, %s FROM events WHERE {where} GROUP BY week ORDER BY week" % SUMS),
-    "by-month": ("Per month", "SELECT substr(date,1,7) AS month, %s FROM events WHERE {where} GROUP BY month ORDER BY month" % SUMS),
-    "by-tool": ("Per tool", "SELECT tool, %s FROM events WHERE {where} GROUP BY tool ORDER BY total DESC" % SUMS),
-    "by-host": ("Per host and tool", "SELECT host, tool, %s FROM events WHERE {where} GROUP BY host, tool ORDER BY total DESC" % SUMS),
-    "by-model": ("Per model", "SELECT tool, model, %s FROM events WHERE {where} GROUP BY tool, model ORDER BY total DESC" % SUMS),
-    "by-model-month": ("Model adoption over time", "SELECT substr(date,1,7) AS month, model, %s FROM events WHERE {where} GROUP BY month, model ORDER BY month, total DESC" % SUMS),
-    "by-project": ("Per working directory", "SELECT cwd, tool, %s FROM events WHERE {where} GROUP BY cwd, tool ORDER BY total DESC" % SUMS),
-    "by-account": ("Per account, applying the accounts.json rules", "SELECT acct(tool,host,plan,cwd,date) AS account, bill(tool,host,plan,cwd,date) AS billing, %s FROM events WHERE {where} GROUP BY 1, 2 ORDER BY total DESC" % SUMS),
-    "by-account-month": ("Per account and month", "SELECT substr(date,1,7) AS month, acct(tool,host,plan,cwd,date) AS account, %s FROM events WHERE {where} GROUP BY 1, 2 ORDER BY month, total DESC" % SUMS),
-    "by-plan": ("Per plan type stamped on the call", "SELECT tool, COALESCE(plan,'?') AS plan, %s FROM events WHERE {where} GROUP BY tool, plan ORDER BY total DESC" % SUMS),
-    "by-kind": ("Main threads vs sub-agents", "SELECT tool, COALESCE(kind,'?') AS kind, %s FROM events WHERE {where} GROUP BY tool, kind ORDER BY total DESC" % SUMS),
-    "by-entrypoint": ("CLI, IDE, desktop, SDK ...", "SELECT tool, COALESCE(entrypoint,'?') AS entrypoint, %s FROM events WHERE {where} GROUP BY tool, entrypoint ORDER BY total DESC" % SUMS),
-    "by-hour": ("Calls by local hour of day (UTC unless the store carries local time)", "SELECT substr(ts,12,2) AS hour, %s FROM events WHERE {where} GROUP BY hour ORDER BY hour" % SUMS),
-    "by-weekday": ("Calls by weekday (0=Sunday)", "SELECT strftime('%%w', date) AS weekday, %s FROM events WHERE {where} GROUP BY weekday ORDER BY weekday" % SUMS),
-    "by-effort": ("Reasoning effort settings", "SELECT tool, COALESCE(effort,'?') AS effort, %s FROM events WHERE {where} GROUP BY tool, effort ORDER BY total DESC" % SUMS),
-    "by-version": ("Client versions", "SELECT tool, COALESCE(version,'?') AS version, MIN(date) AS first_seen, MAX(date) AS last_seen, %s FROM events WHERE {where} GROUP BY tool, version ORDER BY tool, first_seen" % SUMS),
-    "sessions": ("Largest sessions", "SELECT session, tool, host, MIN(ts) AS started, MAX(ts) AS ended, cwd, %s FROM events WHERE {where} GROUP BY session, tool, host ORDER BY total DESC" % SUMS),
+    "totals": ("Totals for the filtered calls", _aggregate(
+        "MIN(date) AS first_day, MAX(date) AS last_day, COUNT(DISTINCT date) AS active_days")),
+    "by-day": ("Per calendar day", _aggregate("date", "date", "date")),
+    "by-week": ("Per ISO week", _aggregate(
+        "strftime('%Y-W%W', date) AS week, MIN(date) AS from_day", "week", "week")),
+    "by-month": ("Per month", _aggregate("substr(date,1,7) AS month", "month", "month")),
+    "by-tool": ("Per tool", _aggregate("tool", "tool")),
+    "by-host": ("Per host and tool", _aggregate("host, tool", "host, tool")),
+    "by-model": ("Per model", _aggregate("tool, model", "tool, model")),
+    "by-model-month": ("Model adoption over time", _aggregate(
+        "substr(date,1,7) AS month, model", "month, model", "month, total DESC")),
+    "by-project": ("Per working directory", _aggregate("cwd, tool", "cwd, tool")),
+    "by-account": ("Per account, applying the accounts.json rules", _aggregate(
+        "acct(tool,host,plan,cwd,date) AS account, bill(tool,host,plan,cwd,date) AS billing", "1, 2")),
+    "by-account-month": ("Per account and month", _aggregate(
+        "substr(date,1,7) AS month, acct(tool,host,plan,cwd,date) AS account", "1, 2", "month, total DESC")),
+    "by-plan": ("Per plan type stamped on the call", _aggregate("tool, COALESCE(plan,'?') AS plan", "tool, plan")),
+    "by-kind": ("Main threads vs sub-agents", _aggregate("tool, COALESCE(kind,'?') AS kind", "tool, kind")),
+    "by-entrypoint": ("CLI, IDE, desktop, SDK ...", _aggregate(
+        "tool, COALESCE(entrypoint,'?') AS entrypoint", "tool, entrypoint")),
+    "by-hour": ("Calls by local hour of day (UTC unless the store carries local time)", _aggregate(
+        "substr(ts,12,2) AS hour", "hour", "hour")),
+    "by-weekday": ("Calls by weekday (0=Sunday)", _aggregate(
+        "strftime('%w', date) AS weekday", "weekday", "weekday")),
+    "by-effort": ("Reasoning effort settings", _aggregate("tool, COALESCE(effort,'?') AS effort", "tool, effort")),
+    "by-version": ("Client versions", _aggregate(
+        "tool, COALESCE(version,'?') AS version, MIN(date) AS first_seen, MAX(date) AS last_seen", "tool, version", "tool, first_seen")),
+    "sessions": ("Largest sessions", _aggregate(
+        "session, tool, host, MIN(ts) AS started, MAX(ts) AS ended, cwd", "session, tool, host")),
     "session": ("Every call of one session (use --session)", "SELECT ts, tool, host, model, kind, input_uncached, cache_read, cache_write, output, reasoning, total, plan, cwd FROM events WHERE {where} ORDER BY ts"),
     "calls": ("Raw calls (use filters and --limit)", "SELECT ts, tool, host, session, model, kind, input_uncached, cache_read, cache_write, output, reasoning, total, plan, cwd FROM events WHERE {where} ORDER BY ts"),
     "biggest-calls": ("Largest single calls", "SELECT ts, tool, host, session, model, input_uncached, cache_read, output, total, cwd FROM events WHERE {where} ORDER BY total DESC"),
-    "cache": ("Cache behaviour per tool", "SELECT tool, ROUND(1.0*SUM(cache_read)/NULLIF(SUM(input_uncached+cache_read+cache_write),0),3) AS cache_read_share, ROUND(1.0*SUM(input_uncached+cache_read+cache_write)/NULLIF(SUM(output),0),1) AS prompt_per_output, %s FROM events WHERE {where} GROUP BY tool ORDER BY total DESC" % SUMS),
+    "cache": ("Cache behaviour per tool", _aggregate(
+        "tool, ROUND(1.0*SUM(cache_read)/NULLIF(SUM(input_uncached+cache_read+cache_write),0),3) AS cache_read_share, "
+        "ROUND(1.0*SUM(input_uncached+cache_read+cache_write)/NULLIF(SUM(output),0),1) AS prompt_per_output", "tool")),
     "first-last": ("First and last activity per tool and host", "SELECT tool, host, MIN(ts) AS first_call, MAX(ts) AS last_call, COUNT(*) AS calls FROM events WHERE {where} GROUP BY tool, host ORDER BY tool, host"),
     "prompts": ("User prompts (use --grep, filters, --limit)", "SELECT ts, tool, host, session, cwd, substr(text,1,300) AS text FROM prompts WHERE {pwhere} ORDER BY ts"),
     "prompt-count": ("Prompts per day", "SELECT substr(ts,1,10) AS date, tool, COUNT(*) AS prompts FROM prompts WHERE {pwhere} GROUP BY date, tool ORDER BY date"),
@@ -73,42 +102,82 @@ def attach_accounts(db, accounts_path):
     except Exception:
         AC = None
 
-    def acct(tool, host, plan, cwd, date):
-        return compile_ai_logs.assign_account({"tool": tool, "host": host, "plan": plan, "cwd": cwd, "date": date}, AC)[0] if AC else None
+    def assignment(values):
+        return compile_ai_logs.assign_account(dict(zip(_ACCOUNT_FIELDS, values)), AC) if AC else (None, None)
 
-    def bill(tool, host, plan, cwd, date):
-        return compile_ai_logs.assign_account({"tool": tool, "host": host, "plan": plan, "cwd": cwd, "date": date}, AC)[1] if AC else None
+    db.create_function("acct", len(_ACCOUNT_FIELDS), lambda *values: assignment(values)[0])
+    db.create_function("bill", len(_ACCOUNT_FIELDS), lambda *values: assignment(values)[1])
 
-    db.create_function("acct", 5, acct)
-    db.create_function("bill", 5, bill)
+
+def _read_only(db):
+    """Constrain free SQL as well as presets, including on the in-memory backends.
+
+    Opening the main file with mode=ro alone still permits attaching another
+    database. Authorize reads and the schema checks used by reporting only.
+    """
+    reads = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, getattr(sqlite3, "SQLITE_RECURSIVE", None)}
+
+    def authorize(action, name, argument, database, source):
+        if action in reads:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_FUNCTION and (argument or "").lower() != "load_extension":
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_PRAGMA:
+            if name.lower() in ("table_info", "table_xinfo"):
+                return sqlite3.SQLITE_OK
+            if name.lower() == "query_only" and (argument or "").lower() in ("", "on", "1"):
+                return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    db.execute("PRAGMA query_only=ON")
+    db.set_authorizer(authorize)
+    return db
+
+
+def _load_memory_store(db, store):
+    """Create only the three known tables. Bind every field, including source-specific metadata."""
+    tables = (
+        ("events", ledger_store.EVENT_COLUMNS, store.iter_events()),
+        ("sessions", ledger_store.SESSION_COLUMNS, store.iter_table("sessions")),
+        ("prompts", ledger_store.PROMPT_COLUMNS, store.iter_table("prompts")),
+    )
+
+    def values(records, columns, include_extra):
+        for record in records:
+            row = [record.get(c) for c in columns]
+            if include_extra:
+                row.append(json.dumps({k: v for k, v in record.items() if k not in columns}))
+            yield row
+
+    for table, columns, records in tables:
+        include_extra = table != "prompts"
+        schema = columns + (["extra TEXT"] if include_extra else [])
+        db.execute(" ".join(("CREATE TABLE", table, "(" + ", ".join(schema) + ")")))
+        parameters = "(" + ",".join("?" for _ in schema) + ")"
+        insert = " ".join(("INSERT INTO", table, "VALUES", parameters))
+        db.executemany(insert, values(records, columns, include_extra))
+    db.commit()
 
 
 def open_db(kind, path):
     """SQLite store: open directly (read-only). JSON/CSV: load into memory."""
     if kind == "sqlite":
         from urllib.parse import quote
-        return sqlite3.connect("file:%s?mode=ro" % quote(path.replace("\\", "/"), safe="/:"), uri=True)
-    st = ledger_store.Store.open(kind, path)
+        uri = "file:%s?mode=ro" % quote(path.replace("\\", "/"), safe="/:")
+        return _read_only(sqlite3.connect(uri, uri=True))
     db = sqlite3.connect(":memory:")
-    db.execute("CREATE TABLE events (%s, extra TEXT)" % ", ".join(ledger_store.EVENT_COLUMNS))
-    db.execute("CREATE TABLE sessions (%s, extra TEXT)" % ", ".join(ledger_store.SESSION_COLUMNS))
-    db.execute("CREATE TABLE prompts (%s)" % ", ".join(ledger_store.PROMPT_COLUMNS))
-    for table, cols, it in (("events", ledger_store.EVENT_COLUMNS, st.iter_events), ("sessions", ledger_store.SESSION_COLUMNS, lambda: st.iter_table("sessions")), ("prompts", ledger_store.PROMPT_COLUMNS, lambda: st.iter_table("prompts"))):
-        rows = []
-        for r in it():
-            known = [r.get(c) for c in cols]
-            if table != "prompts":
-                known.append(json.dumps({k: v for k, v in r.items() if k not in cols}))
-            rows.append(known)
-        db.executemany("INSERT INTO %s VALUES (%s)" % (table, ",".join("?" * (len(cols) + (0 if table == "prompts" else 1)))), rows)
-    db.commit()
-    st.close()
-    return db
+    try:
+        with closing(ledger_store.Store.open(kind, path)) as store:
+            _load_memory_store(db, store)
+    except BaseException:
+        db.close()
+        raise
+    return _read_only(db)
 
 
 def build_where(a, table="events"):
     w, args = [], []
-    date_col = "date" if table == "events" else "substr(ts,1,10)" if table == "prompts" else "substr(first_ts,1,10)"
+    date_col = _DATE_FIELDS[table]
     if a.since:
         w.append("%s >= ?" % date_col)
         args.append(a.since)
@@ -143,7 +212,8 @@ def build_where(a, table="events"):
 
 def run_query(db, sql, args, limit=None):
     if limit:
-        sql = sql.rstrip().rstrip(";") + " LIMIT %d" % limit
+        sql = sql.rstrip().rstrip(";") + " LIMIT ?"
+        args = (*args, limit)
     cur = db.execute(sql, args)
     cols = [d[0] for d in cur.description]
     return cols, cur.fetchall()
@@ -166,14 +236,14 @@ def emit(cols, rows, fmt, out=sys.stdout):
         def cell(v):
             if v is None:
                 return ""
-            if isinstance(v, int) and not isinstance(v, bool) and abs(v) >= 10000:
+            if isinstance(v, int) and not isinstance(v, bool) and abs(v) >= _GROUP_DIGITS_FROM:
                 return "{:,}".format(v)
             if isinstance(v, str):
-                return safety.clean_for_terminal(v, limit=400).replace("\n", " ").replace("\t", " ")
+                return safety.clean_for_terminal(v, limit=_MAX_CELL_CHARS).replace("\n", " ").replace("\t", " ")
             return str(v)
         srow = [[cell(v) for v in r] for r in rows]
         widths = [max([len(c)] + [len(r[i]) for r in srow]) for i, c in enumerate(cols)]
-        widths = [min(w, 60) for w in widths]
+        widths = [min(w, _MAX_COLUMN_WIDTH) for w in widths]
         line = "  ".join(c.ljust(widths[i])[:widths[i]] for i, c in enumerate(cols))
         out.write(line + "\n" + "-" * len(line) + "\n")
         for r in srow:
@@ -192,7 +262,7 @@ def main():
     ap.add_argument("--accounts", help="accounts.json for acct()/bill() (default from the ledger config)")
     for f in ("since", "until", "tool", "host", "account", "model", "project", "session", "kind", "plan", "billing", "grep"):
         ap.add_argument("--" + f)
-    ap.add_argument("--limit", type=int, default=50)
+    ap.add_argument("--limit", type=int, default=_DEFAULT_LIMIT)
     ap.add_argument("--format", default="table", choices=["table", "csv", "json", "jsonl"])
     a = ap.parse_args()
     if a.presets or not a.preset:

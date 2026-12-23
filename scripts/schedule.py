@@ -39,12 +39,19 @@ TASK_NAME = "AI Usage Ledger"
 MARK = "# ai-usage-ledger"
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
-WEEKDAYS = {"mon": ("MON", 1), "tue": ("TUE", 2), "wed": ("WED", 3), "thu": ("THU", 4), "fri": ("FRI", 5), "sat": ("SAT", 6), "sun": ("SUN", 0)}
+WEEKDAYS = {day.lower(): (day, index) for index, day in enumerate(("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"))}
+CONSENT_HASH_LENGTH = 16  # hex characters stored by existing consent records
 
 
 def parse_time(t):
-    hh, mm = (t or "03:00").split(":")
-    return int(hh) % 24, int(mm) % 60
+    """Reject an invalid clock time rather than scheduling a different hour than the one disclosed."""
+    if not re.fullmatch(r"\d{1,2}:\d{2}", str(t or "")):
+        raise SystemExit("time must be HH:MM")
+    try:
+        when = datetime.strptime(t, "%H:%M")
+    except ValueError:
+        raise SystemExit("time must be between 00:00 and 23:59") from None
+    return when.hour, when.minute
 
 
 def wrapper_path(home):
@@ -108,7 +115,7 @@ def _run(cmd, dry_run=False, input_text=None):
         return 0, ""
     r = subprocess.run(cmd, capture_output=True, text=True, input=input_text)
     if r.returncode != 0:
-        # schtasks / crontab / ssh output is untrusted for the terminal: no escape sequences, no C0 controls
+        # Scheduler diagnostics can contain terminal escape sequences.
         sys.stderr.write(safety.clean_for_terminal((r.stderr or r.stdout or "").strip()) + "\n")
     return r.returncode, r.stdout
 
@@ -133,7 +140,7 @@ def material_config(home, python, frequency, time_, weekday, flags, expires, man
                 M = json.load(fh)
             # the whole manifest, normalised, is part of the consent: workdir, package_accounts, interpreters,
             # pricing/accounts paths and every host field, not just a summary of the roots
-            manifest_sha = hashlib.sha256(json.dumps(M, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+            manifest_sha = hashlib.sha256(json.dumps(M, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:CONSENT_HASH_LENGTH]
             for h in M.get("hosts", []):
                 roots = {k: v for k, v in h.items() if k.endswith("_roots") or k.endswith("_dbs")}
                 hosts.append({"name": h.get("name"), "kind": h.get("kind", "local"), "ssh": h.get("ssh"), "distro": h.get("distro"), "roots": roots})
@@ -144,7 +151,7 @@ def material_config(home, python, frequency, time_, weekday, flags, expires, man
 
 
 def config_hash(mat):
-    return hashlib.sha256(json.dumps(mat, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(mat, sort_keys=True).encode("utf-8")).hexdigest()[:CONSENT_HASH_LENGTH]
 
 
 def sensitive_reasons(mat):
@@ -238,8 +245,6 @@ def existing_entry():
 
 def install(home, python, frequency, time_, weekday="mon", flags=(), dry_run=False, expires=None, manifest=None, workdir=None, consent="ask"):
     """consent: "ask" (typed confirmation on a terminal, else a valid consent file is required), or "file" (consent file only)."""
-    if not re.fullmatch(r"\d{1,2}:\d{2}", str(time_ or "")):
-        raise SystemExit("time must be HH:MM")
     hh, mm = parse_time(time_)
     if frequency == "none":
         return remove(home, dry_run)

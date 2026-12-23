@@ -22,96 +22,26 @@ import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
 
-# safety.py holds the shared predicates; this file is also copied alone to SSH hosts (run_pipeline.py scp's only the
-# scanner), so when the module is not beside us the same two rules are applied by the fallbacks below.
-try:
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import safety as _safety
-except ImportError:  # standalone copy on a remote host
-    _safety = None
+# The SSH pipeline copies safety.py and goose_usage.py with this scanner.
+# Import the same privacy checks on every host, including importlib callers.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import goose_usage  # noqa: E402
+from safety import (  # noqa: E402
+    check_account_map,
+    check_generic_root,
+    is_credential_file,
+    private_dir as _private_dir,
+    private_open as _private_open,
+)
 
-import goose_usage  # noqa: E402 -- resolve sibling modules for importlib callers too
-
-_FALLBACK_CRED_BASENAMES = ("auth.json", ".credentials.json", "credentials.json", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")
-_FALLBACK_CRED_PATTERNS = re.compile(r"(?:^|[^a-z])(?:token|secret|credential|password|passwd|apikey|api_key)(?:[^a-z]|$)|\.pem$|\.key$|\.p12$|\.pfx$|^\.env\.|^id_rsa|^id_ed25519", re.IGNORECASE)
-_FALLBACK_CRED_DIRS = {".ssh", ".aws", ".gnupg", ".azure", ".kube", ".docker"}
-_FALLBACK_BROAD_DIRS = {"", "appdata", "roaming", "local", ".config", ".local", "share", "documents", "desktop", "downloads", "users", "home", "library", "application support"}
-
-
-def is_credential_file(path):
-    """True for anything that looks like a credential, key or secret store: never read by the generic sniffer."""
-    if _safety is not None:
-        return _safety.is_credential_file(path)
-    p = str(path or "").replace("\\", "/")
-    base = p.rstrip("/").split("/")[-1]
-    if base.lower() in _FALLBACK_CRED_BASENAMES or _FALLBACK_CRED_PATTERNS.search(base):
-        return True
-    return any(part in _FALLBACK_CRED_DIRS for part in p.split("/")[:-1])
-
-
-def check_generic_root(path):
-    """A generic-sniffer root must be one tool's own directory, never a home, drive root or broad container
-    (AppData, .config, Documents ...): every JSON file below it will be read. Raises SystemExit when refused."""
-    if _safety is not None:
-        return _safety.check_generic_root(path)
-    p = str(path or "").replace("\\", "/").rstrip("/")
-    home = os.path.expanduser("~").replace("\\", "/").rstrip("/")
-    norm = p.lower()
-    if norm in ("", home.lower()) or re.fullmatch(r"[a-z]:", norm) or norm in ("/", "/home", "/users", "/root", "/mnt", "/srv", "/opt", "/var", "/tmp"):
-        raise SystemExit("generic root %r is a home, drive or system root; point it at the tool's own directory" % p)
-    parts = [x for x in norm.split("/") if x]
-    if (parts[-1] if parts else "") in _FALLBACK_BROAD_DIRS:
-        raise SystemExit("generic root %r is a broad directory; point it at the tool's own directory below it" % p)
-    return p
-
-
-
-def _private_dir(path):
-    """Create or tighten an output directory (0700 on POSIX). Uses safety.py when it sits beside us, stdlib otherwise."""
-    if _safety is not None:
-        return _safety.private_dir(path)
-    os.makedirs(path, exist_ok=True)
-    if os.name != "nt":
-        try:
-            if os.stat(path).st_mode & 0o077:
-                os.chmod(path, 0o700)
-        except OSError:
-            pass
-    return path
-
-
-def _private_file(path):
-    """Tighten an existing output file to 0600 on POSIX; no-op on Windows."""
-    if _safety is not None:
-        return _safety.private_file(path)
-    if os.name != "nt" and path and os.path.exists(path):
-        try:
-            if os.stat(path).st_mode & 0o077:
-                os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return path
-
-
-@contextlib.contextmanager
-def _private_open(path, mode="w", encoding="utf-8", newline=None):
-    """Open a sensitive scan/report file as 0600 from creation; its directory is made 0700 first.
-
-    The mode passed to os.open only applies at creation, so an existing file opened with truncation is
-    tightened afterwards by _private_file()."""
-    _private_dir(os.path.dirname(os.path.abspath(path)) or ".")
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_APPEND if "a" in mode else os.O_TRUNC)
-    fd = os.open(path, flags, 0o600)
-    try:
-        if "b" in mode:
-            fh = os.fdopen(fd, "wb")
-        else:
-            fh = os.fdopen(fd, "w", encoding=encoding, newline=newline)
-        with fh:
-            yield fh
-    finally:
-        _private_file(path)
+PROGRESS_FILE_INTERVAL = 200
+PROMPT_PREVIEW_CHARS = 2000
+MAX_GENERIC_FILE_BYTES = 512 * 1024 * 1024
+MAX_GENERIC_DEPTH = 12
+TOKENS_PER_RATE_UNIT = 1_000_000.0
+EVENT_COST_DECIMALS = 6
 
 
 class _NullWriter:
@@ -181,11 +111,19 @@ def event(tool, host, ts, session, model, **kw):
     return e
 
 
-def walk_files(root, pattern):
+def private_source(path):
+    return is_credential_file(path) or is_credential_file(os.path.realpath(path))
+
+
+def _matching_files(root, pattern):
     for dirpath, dirnames, filenames in os.walk(root):
         for fn in filenames:
             if pattern(fn):
                 yield os.path.join(dirpath, fn)
+
+
+def walk_files(root, pattern):
+    return (path for path in _matching_files(root, pattern) if not private_source(path))
 
 
 def _claude_identity(source, line, native_id):
@@ -234,7 +172,7 @@ def scan_claude(root, host, out, stats, seen_msg_ids, session_meta):
             continue
         stats.bytes += size
         proj_dir = os.path.relpath(os.path.dirname(path), proj_root).split(os.sep)[0]
-        base = os.path.basename(path)[:-6]
+        base = os.path.basename(path)[:-len(".jsonl")]
         is_agent = base.startswith("agent-")
         session_id = None
         cwd = None
@@ -335,13 +273,13 @@ def scan_claude(root, host, out, stats, seen_msg_ids, session_meta):
             "first_ts": iso(first_ts), "last_ts": iso(last_ts), "user_msgs": n_user, "tool_calls": n_tool,
             "version": version,
         })
-        if stats.files % 200 == 0:
+        if stats.files % PROGRESS_FILE_INTERVAL == 0:
             stats.log(path)
 
 
 def scan_claude_history(root, host, out_prompts):
     p = os.path.join(root, "history.jsonl")
-    if not os.path.isfile(p):
+    if not os.path.isfile(p) or private_source(p):
         return 0
     n = 0
     with open(p, "rb") as fh:
@@ -362,23 +300,71 @@ def scan_claude_history(root, host, out_prompts):
 # Codex   ~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl  and archived_sessions/
 # ----------------------------------------------------------------------------
 
+_CODEX_THREAD_COLUMNS = (
+    "id", "model", "cwd", "title", "tokens_used", "created_at", "updated_at",
+    "source", "thread_source", "cli_version", "archived", "reasoning_effort",
+)
+
+
 def load_codex_threads(root):
     """thread id -> row from state_5.sqlite (for model fallback + cross-check)."""
     threads = {}
     db = os.path.join(root, "state_5.sqlite")
-    if not os.path.isfile(db):
+    if not os.path.isfile(db) or private_source(db):
         return threads
     try:
-        uri = "file:%s?mode=ro" % db.replace("\\", "/")
-        c = sqlite3.connect(uri, uri=True)
-        cols = [r[1] for r in c.execute("pragma table_info(threads)")]
-        want = [x for x in ("id", "model", "cwd", "title", "tokens_used", "created_at", "updated_at", "source", "thread_source", "cli_version", "archived", "reasoning_effort") if x in cols]
-        for row in c.execute("select %s from threads" % ",".join(want)):
-            threads[row[0]] = dict(zip(want, row))
-        c.close()
+        uri = Path(db).absolute().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(uri, uri=True)) as c:
+            cols = {row[1] for row in c.execute("PRAGMA table_info(threads)")}
+            if "id" not in cols:
+                raise ValueError("missing threads.id")
+            # Codex schemas vary. Select only known columns, never interpolate
+            # identifiers supplied by the source database or read unrelated data.
+            want = [name for name in _CODEX_THREAD_COLUMNS if name in cols]
+            query = " ".join(("SELECT", ", ".join(want), "FROM threads"))
+            for row in c.execute(query):
+                threads[row[0]] = dict(zip(want, row))
     except Exception as ex:
         sys.stderr.write("sqlite threads read failed %s: %s\n" % (db, ex))
     return threads
+
+
+def _codex_records(fh, stats, validate_archive):
+    """Validate every archive record, yielding only those on the replay timeline."""
+    timeline_types = (b'"token_count"', b'"turn_context"', b'"session_meta"',
+                      b'"user_message"', b'"function_call"', b'"custom_tool_call"')
+    for raw in fh:
+        stats.lines += 1
+        if not raw.strip():
+            continue
+        participates = any(tag in raw for tag in timeline_types)
+        if not participates and not validate_archive:
+            continue
+        try:
+            record = json.loads(raw)
+        except (ValueError, RecursionError):
+            stats.errors += 1
+            continue
+        if not isinstance(record, dict):
+            if validate_archive:
+                stats.errors += 1
+            continue
+        if participates:
+            yield record
+
+
+def _codex_archive_id(meta, fallback):
+    native = meta.get("id")
+    if isinstance(native, str) and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", native, re.I):
+        return native.lower()
+    return fallback
+
+
+def _replay_gap(previous, current):
+    """A gap longer than two seconds ends the initial burst of copied history."""
+    before = parse_iso(iso(previous) or "")
+    after = parse_iso(iso(current) or "")
+    return before is not None and after is not None and (after - before).total_seconds() > 2
 
 
 def scan_codex(root, host, out, stats, session_meta, thread_rows, *, rollout_paths=None, open_rollout=None):
@@ -402,7 +388,7 @@ def scan_codex(root, host, out, stats, session_meta, thread_rows, *, rollout_pat
             if filename.endswith((".gz", ".zst")):
                 filename = filename.rsplit(".", 1)[0]
             m = re.search(r"rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([0-9a-f-]{36})\.jsonl$", filename)
-            thread_id = m.group(1) if m else filename[:-6]
+            thread_id = m.group(1) if m else filename[:-len(".jsonl")]
             trow = thread_rows.get(thread_id, {})
             meta = {}
             model = None
@@ -422,61 +408,32 @@ def scan_codex(root, host, out, stats, session_meta, thread_rows, *, rollout_pat
             prev_line_ts = None
             try:
                 with (open_rollout(path) if open_rollout else open(path, "rb")) as fh:
-                    for raw in fh:
-                        stats.lines += 1
-                        if not raw.strip():
-                            continue
-                        participates = (b'"token_count"' in raw or b'"turn_context"' in raw
-                                        or b'"session_meta"' in raw or b'"user_message"' in raw
-                                        or b'"function_call"' in raw or b'"custom_tool_call"' in raw)
-                        if not participates and rollout_paths is None:
-                            continue
-                        try:
-                            d = json.loads(raw)
-                        except Exception:
-                            stats.errors += 1
-                            continue
-                        if not isinstance(d, dict):
-                            if rollout_paths is not None:
-                                stats.errors += 1
-                            continue
-                        # Archive validation also reads records outside the replay timeline.
-                        if not participates:
-                            continue
+                    for d in _codex_records(fh, stats, rollout_paths is not None):
                         t = d.get("type")
                         ts = d.get("timestamp")
                         if ts and first_line_ts is None:
                             first_line_ts = ts
                         if ts:
                             last_ts = ts
-                        # replay detection: the copied history is written as one burst; the first
-                        # gap of more than 2 s between consecutive lines ends it
-                        if in_replay and ts and prev_line_ts:
-                            a_, b_ = parse_iso(iso(prev_line_ts) or ""), parse_iso(iso(ts) or "")
-                            if a_ and b_ and (b_ - a_).total_seconds() > 2:
-                                in_replay = False
+                        if in_replay and ts and prev_line_ts and _replay_gap(prev_line_ts, ts):
+                            in_replay = False
                         if ts:
                             prev_line_ts = ts
                         p = d.get("payload")
+                        if t not in ("session_meta", "turn_context", "response_item", "event_msg"):
+                            continue
                         if not isinstance(p, dict):
-                            if t in ("session_meta", "turn_context", "response_item", "event_msg"):
-                                stats.errors += 1
+                            stats.errors += 1
+                            continue
+                        if t == "session_meta" and meta:
+                            # A second session_meta is the replayed parent's.
+                            forked = in_replay = True
                             continue
                         if t == "session_meta":
-                            if meta:
-                                # a second session_meta is the replayed parent's: proof of replay
-                                forked = True
-                                in_replay = True
-                                continue
                             meta = p
-                            native = p.get("id")
-                            if rollout_paths is not None and isinstance(native, str) and re.fullmatch(
-                                    r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", native, re.I):
-                                thread_id = native.lower()
-                            forked = bool(p.get("forked_from_id"))
+                            thread_id = _codex_archive_id(p, thread_id) if rollout_paths is not None else thread_id
                             src = p.get("source")
-                            if isinstance(src, dict) and "subagent" in src:
-                                forked = True
+                            forked = bool(p.get("forked_from_id")) or (isinstance(src, dict) and "subagent" in src)
                             in_replay = forked
                             continue
                         if t == "turn_context":
@@ -486,14 +443,10 @@ def scan_codex(root, host, out, stats, session_meta, thread_rows, *, rollout_pat
                             effort = ((settings.get("reasoning_effort") if isinstance(settings, dict) else None)
                                       or p.get("reasoning_effort") or effort)
                             continue
-                        if t == "response_item":
-                            pt = p.get("type")
-                            if pt in ("function_call", "custom_tool_call"):
-                                n_tool += 1
-                            continue
-                        if t != "event_msg":
-                            continue
                         pt = p.get("type")
+                        if t == "response_item":
+                            n_tool += int(pt in ("function_call", "custom_tool_call"))
+                            continue
                         if pt == "user_message":
                             n_user += 1
                             continue
@@ -569,13 +522,13 @@ def scan_codex(root, host, out, stats, session_meta, thread_rows, *, rollout_pat
                 "sqlite_tokens_used": trow.get("tokens_used"), "title": trow.get("title"),
                 "archived": archived, "plans": plan_counts,
             })
-            if stats.files % 200 == 0:
+            if stats.files % PROGRESS_FILE_INTERVAL == 0:
                 stats.log(path)
 
 
 def scan_codex_history(root, host, out_prompts):
     p = os.path.join(root, "history.jsonl")
-    if not os.path.isfile(p):
+    if not os.path.isfile(p) or private_source(p):
         return 0
     n = 0
     with open(p, "rb") as fh:
@@ -602,7 +555,7 @@ def scan_copilot(root, host, out, stats, session_meta, out_prompts):
         return
     for sid in os.listdir(ss):
         path = os.path.join(ss, sid, "events.jsonl")
-        if not os.path.isfile(path):
+        if not os.path.isfile(path) or private_source(path):
             continue
         stats.files += 1
         size = os.path.getsize(path)
@@ -629,23 +582,28 @@ def scan_copilot(root, host, out, stats, session_meta, out_prompts):
                     last_ts = ts
                 if t == "session.start":
                     cwd = (data.get("context") or {}).get("cwd")
-                elif t == "session.auto_mode_resolved":
+                    continue
+                if t == "session.auto_mode_resolved":
                     model = data.get("chosenModel") or model
-                elif t == "session.model_change":
+                    continue
+                if t == "session.model_change":
                     model = data.get("newModel") or model
-                elif t == "user.message":
+                    continue
+                if t == "user.message":
                     n_user += 1
                     out_prompts.write(json.dumps({"tool": "copilot-cli", "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": data.get("content")}) + "\n")
-                elif t == "tool.execution_start":
+                    continue
+                if t == "tool.execution_start":
                     n_tool += 1
-                elif t == "assistant.message":
+                    continue
+                if t == "assistant.message" and "outputTokens" in data:
                     # assistant.message only carries outputTokens; the authoritative
                     # per-session totals arrive in session.shutdown.tokenDetails
-                    if "outputTokens" in data:
-                        n_ev += 1
-                        msg_out += data.get("outputTokens") or 0
-                        model = data.get("model") or model
-                elif t == "session.shutdown" and isinstance(data.get("tokenDetails"), dict):
+                    n_ev += 1
+                    msg_out += data.get("outputTokens") or 0
+                    model = data.get("model") or model
+                    continue
+                if t == "session.shutdown" and isinstance(data.get("tokenDetails"), dict):
                     td = data["tokenDetails"]
 
                     def g(k, td=td):
@@ -673,12 +631,12 @@ def scan_copilot(root, host, out, stats, session_meta, out_prompts):
 # ----------------------------------------------------------------------------
 
 def scan_opencode(db, host, out, stats, session_meta, out_prompts):
-    if not os.path.isfile(db):
+    if not os.path.isfile(db) or private_source(db):
         return
     stats.files += 1
     stats.bytes += os.path.getsize(db)
     try:
-        c = sqlite3.connect("file:%s?mode=ro" % db.replace("\\", "/"), uri=True)
+        c = sqlite3.connect(Path(db).absolute().as_uri() + "?mode=ro", uri=True)
         sess = {}
         for row in c.execute("select id, directory, title, model, time_created, time_updated, cost from session"):
             sess[row[0]] = {"cwd": row[1], "title": row[2], "model": row[3], "first_ts": iso(row[4]), "last_ts": iso(row[5]), "cost": row[6]}
@@ -741,7 +699,7 @@ def scan_openclaw(root, host, out, stats, session_meta, out_prompts, seen=None, 
         parts = path.replace("\\", "/").split("/")
         agent = parts[-3] if len(parts) >= 3 else "?"
         deploy = root.rstrip("/\\").split("/")[-1]
-        sid = os.path.basename(path)[:-6]
+        sid = os.path.basename(path)[:-len(".jsonl")]
         cwd = None
         model = provider = None
         first_ts = last_ts = None
@@ -763,16 +721,18 @@ def scan_openclaw(root, host, out, stats, session_meta, out_prompts, seen=None, 
                     last_ts = ts
                 if t == "session":
                     cwd = d.get("cwd")
-                elif t == "model_change":
+                    continue
+                if t == "model_change":
                     provider, model = d.get("provider"), d.get("modelId")
-                elif t == "message":
+                    continue
+                if t == "message":
                     m = d.get("message") or {}
                     if m.get("role") == "user":
                         n_user += 1
                         c = m.get("content")
                         txt = c if isinstance(c, str) else next((x.get("text") for x in c if isinstance(x, dict) and x.get("type") == "text"), None) if isinstance(c, list) else None
                         if txt:
-                            out_prompts.write(json.dumps({"tool": "openclaw", "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": txt[:2000]}) + "\n")
+                            out_prompts.write(json.dumps({"tool": "openclaw", "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": txt[:PROMPT_PREVIEW_CHARS]}) + "\n")
                         continue
                     if m.get("role") != "assistant":
                         continue
@@ -817,7 +777,7 @@ def _load_json_or_jsonl(path):
     txt = raw.decode("utf-8", "replace").strip()
     if not txt:
         return None
-    if txt[0] == "{" and txt.count(chr(10)) < 2 or path.endswith(".json"):
+    if txt[0] == "{" and txt.count("\n") < 2 or path.endswith(".json"):
         try:
             d = json.loads(txt)
             if isinstance(d, dict):
@@ -825,7 +785,7 @@ def _load_json_or_jsonl(path):
         except Exception:
             pass
     head, msgs = {}, []
-    for line in txt.split(chr(10)):
+    for line in txt.split("\n"):
         line = line.strip()
         if not line:
             continue
@@ -869,7 +829,7 @@ def scan_gemini(root, host, out, stats, session_meta, out_prompts, tool="gemini-
                 c = m.get("content")
                 txt = c if isinstance(c, str) else next((x.get("text") for x in c if isinstance(x, dict) and x.get("text")), None) if isinstance(c, list) else None
                 if txt:
-                    out_prompts.write(json.dumps({"tool": tool, "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": txt[:2000]}) + chr(10))
+                    out_prompts.write(json.dumps({"tool": tool, "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": txt[:PROMPT_PREVIEW_CHARS]}) + "\n")
                 continue
             tk = m.get("tokens")
             if not tk:
@@ -881,7 +841,7 @@ def scan_gemini(root, host, out, stats, session_meta, out_prompts, tool="gemini-
                 output=(tk.get("output") or 0) + (tk.get("thoughts") or 0), reasoning=tk.get("thoughts") or 0,
                 cwd=cwd, kind=kind, entrypoint=tool, request_id=m.get("id"), src=path,
             )
-            out.write(json.dumps(e) + chr(10))
+            out.write(json.dumps(e) + "\n")
             stats.events += 1
             n_ev += 1
         session_meta.append({"tool": tool, "host": host, "session": sid, "file": path, "bytes": size, "cwd": cwd, "kind": kind,
@@ -903,7 +863,7 @@ def scan_cline(root, host, out, stats, session_meta, out_prompts, tool="cline"):
         model = None
         cwd = None
         mp = os.path.join(task_dir, "task_metadata.json")
-        if os.path.isfile(mp):
+        if os.path.isfile(mp) and not private_source(mp):
             try:
                 md = json.load(open(mp, encoding="utf-8", errors="replace"))
                 mu = md.get("model_usage") or []
@@ -929,7 +889,7 @@ def scan_cline(root, host, out, stats, session_meta, out_prompts, tool="cline"):
             say = m.get("say") or m.get("ask")
             if say == "text" and m.get("type") == "say" and m.get("text") and n_user == 0:
                 n_user += 1
-                out_prompts.write(json.dumps({"tool": tool, "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": str(m.get("text"))[:2000]}) + chr(10))
+                out_prompts.write(json.dumps({"tool": tool, "host": host, "ts": iso(ts), "session": sid, "cwd": cwd, "text": str(m.get("text"))[:PROMPT_PREVIEW_CHARS]}) + "\n")
             if say == "tool":
                 n_tool += 1
             if say != "api_req_started":
@@ -946,7 +906,7 @@ def scan_cline(root, host, out, stats, session_meta, out_prompts, tool="cline"):
                 output=info.get("tokensOut") or 0, reasoning=0, cwd=cwd, kind="main", entrypoint=tool,
                 cost_usd=info.get("cost"), src=path,
             )
-            out.write(json.dumps(e) + chr(10))
+            out.write(json.dumps(e) + "\n")
             stats.events += 1
             n_ev += 1
         session_meta.append({"tool": tool, "host": host, "session": sid, "file": path, "bytes": size, "cwd": cwd, "kind": "main", "model": model,
@@ -976,6 +936,8 @@ def scan_aider(root, host, out, stats, session_meta, out_prompts, max_depth=6):
         if ".aider.chat.history.md" not in filenames:
             continue
         path = os.path.join(dirpath, ".aider.chat.history.md")
+        if private_source(path):
+            continue
         stats.files += 1
         size = os.path.getsize(path)
         stats.bytes += size
@@ -997,7 +959,7 @@ def scan_aider(root, host, out, stats, session_meta, out_prompts, max_depth=6):
                     continue
                 if line.startswith("#### "):
                     n_user += 1
-                    out_prompts.write(json.dumps({"tool": "aider", "host": host, "ts": iso(started), "session": session, "cwd": dirpath, "text": line[5:].strip()[:2000]}) + chr(10))
+                    out_prompts.write(json.dumps({"tool": "aider", "host": host, "ts": iso(started), "session": session, "cwd": dirpath, "text": line[5:].strip()[:PROMPT_PREVIEW_CHARS]}) + "\n")
                     continue
                 m = _AIDER_TOK.search(line)
                 if not m:
@@ -1005,7 +967,7 @@ def scan_aider(root, host, out, stats, session_meta, out_prompts, max_depth=6):
                 e = event("aider", host, iso(started), session or dirpath, model,
                           input_uncached=_aider_num(m.group(1)), output=_aider_num(m.group(2)), cwd=dirpath, kind="main", entrypoint="aider",
                           cost_usd=float(m.group(3)) if m.group(3) else None, src=path)
-                out.write(json.dumps(e) + chr(10))
+                out.write(json.dumps(e) + "\n")
                 stats.events += 1
                 n_ev += 1
         session_meta.append({"tool": "aider", "host": host, "session": session or dirpath, "file": path, "bytes": size, "cwd": dirpath, "kind": "main", "model": model,
@@ -1062,7 +1024,7 @@ def scan_kimi(root, host, out, stats, session_meta, out_prompts):
                     continue
                 e = event("kimi", host, iso(ts), sid, model or "kimi-for-coding", input_uncached=iu, cache_read=cr, cache_write=cw, output=o,
                           kind=kind, entrypoint="kimi", src=path)
-                out.write(json.dumps(e) + chr(10))
+                out.write(json.dumps(e) + "\n")
                 stats.events += 1
                 n_ev += 1
         session_meta.append({"tool": "kimi", "host": host, "session": sid, "file": path, "bytes": size, "kind": kind, "model": model,
@@ -1094,7 +1056,7 @@ def scan_vibe(root, host, out, stats, session_meta, out_prompts):
         if pt or ct:
             e = event("mistral-vibe", host, iso(ts), sid, model, input_uncached=pt, output=ct, cwd=cwd, kind="subagent" if "/agents/" in path.replace("\\", "/") else "main",
                       entrypoint="vibe", cost_usd=st.get("session_cost"), src=path, granularity="session")
-            out.write(json.dumps(e) + chr(10))
+            out.write(json.dumps(e) + "\n")
             stats.events += 1
         session_meta.append({"tool": "mistral-vibe", "host": host, "session": sid, "file": path, "bytes": size, "cwd": cwd, "kind": "main", "model": model,
                              "first_ts": iso(ts), "last_ts": iso(md.get("updated_at")), "calls": 1 if (pt or ct) else 0})
@@ -1121,7 +1083,7 @@ def scan_continue(root, host, out, stats, session_meta, out_prompts):
                 e = event("continue", host, iso(d.get("timestamp")), d.get("sessionId") or os.path.basename(os.path.dirname(path)),
                           "%s/%s" % (d.get("provider"), d.get("model")) if d.get("provider") else d.get("model"),
                           input_uncached=d.get("promptTokens") or 0, output=d.get("generatedTokens") or 0, kind="main", entrypoint="continue", src=path)
-                out.write(json.dumps(e) + chr(10))
+                out.write(json.dumps(e) + "\n")
                 stats.events += 1
                 n_ev += 1
         session_meta.append({"tool": "continue", "host": host, "session": os.path.basename(os.path.dirname(path)), "file": path, "bytes": size, "kind": "main", "calls": n_ev})
@@ -1156,7 +1118,7 @@ def _walk_usage(node, ctx, found, depth=0):
     """Yield (usage_dict, context) for every usage-like dict; ctx carries nearest model/timestamp/cost seen above."""
     if goose_usage.is_goose_session(node):
         return  # Goose exports/counters are never generic billable calls.
-    if depth > 12:
+    if depth > MAX_GENERIC_DEPTH:
         return
     if isinstance(node, dict):
         c = dict(ctx)
@@ -1189,13 +1151,32 @@ def _is_mini_swe_source(value):
                                       or value.get("schema") == "mini-swe-agent-usage-1")
 
 
+def _generic_jsonl(fh, stats, found):
+    for line_number, raw in enumerate(fh):
+        stats.lines += 1
+        candidate = any(tag in raw for tag in (b"usage", b"token", b"Tokens"))
+        if line_number and not candidate:
+            continue
+        try:
+            document = json.loads(raw)
+            # A legacy Goose header identifies the entire transcript.
+            if line_number == 0 and goose_usage.is_goose_session(document):
+                return
+            if candidate and not _is_mini_swe_source(document):
+                _walk_usage(document, {}, found)
+        except (ValueError, RecursionError):
+            if candidate:
+                stats.errors += 1
+
+
 def scan_generic(root, host, out, stats, session_meta, out_prompts, tool):
     """Best-effort reader for tools without a dedicated parser (pi, codebuff, droid, amp, LM Studio, ...).
     Reads every .json/.jsonl under root and emits one event per usage-shaped object. Verify on a sample.
-    Credential-looking files (auth.json, *token*, *.pem, .env* ...) are never opened; returns how many were skipped."""
+    Return the number of credential-like files excluded by the shared safety policy."""
     skipped = 0
-    for path in walk_files(root, lambda f: f.endswith(".json") or f.endswith(".jsonl")):
-        if is_credential_file(path):
+    # Count private paths before filtering them out of the inventory.
+    for path in _matching_files(root, lambda f: f.endswith((".json", ".jsonl"))):
+        if private_source(path):
             skipped += 1
             continue
         stats.files += 1
@@ -1203,29 +1184,14 @@ def scan_generic(root, host, out, stats, session_meta, out_prompts, tool):
             size = os.path.getsize(path)
         except OSError:
             continue
-        if size > 512 * 1024 * 1024:
+        if size > MAX_GENERIC_FILE_BYTES:
             continue
         stats.bytes += size
         found = []
         try:
             if path.endswith(".jsonl"):
                 with open(path, "rb") as fh:
-                    for line_number, raw in enumerate(fh):
-                        stats.lines += 1
-                        if line_number == 0:
-                            try:
-                                if goose_usage.is_goose_session(json.loads(raw)):
-                                    break  # Legacy header owns the whole transcript, not just this line.
-                            except (ValueError, RecursionError):
-                                pass
-                        if not any(k.encode() in raw for k in ("usage", "token", "Tokens")):
-                            continue
-                        try:
-                            document = json.loads(raw)
-                            if not _is_mini_swe_source(document):
-                                _walk_usage(document, {}, found)
-                        except Exception:
-                            stats.errors += 1
+                    _generic_jsonl(fh, stats, found)
             else:
                 with open(path, encoding="utf-8", errors="replace") as stream:
                     document = json.load(stream)
@@ -1251,7 +1217,7 @@ def scan_generic(root, host, out, stats, session_meta, out_prompts, tool):
                 cost = u["cost"]
             e = event(tool, host, iso(c.get("ts")), sid, c.get("model"), input_uncached=iu, cache_read=cr, cache_write=_first(u, _CW_KEYS) or 0,
                       output=_first(u, _OUT_KEYS) or 0, reasoning=_first(u, _RS_KEYS) or 0, kind="main", entrypoint=tool, cost_usd=cost, src=path, granularity="generic")
-            out.write(json.dumps(e) + chr(10))
+            out.write(json.dumps(e) + "\n")
             stats.events += 1
             n_ev += 1
         session_meta.append({"tool": tool, "host": host, "session": sid, "file": path, "bytes": size, "kind": "main", "calls": n_ev})
@@ -1270,6 +1236,7 @@ def _generic_specs(specs):
         if not root:
             tool, root = "generic", tool
         check_generic_root(root)
+        check_generic_root(os.path.realpath(root))
         pairs.append((tool, root))
     return pairs
 
@@ -1468,8 +1435,8 @@ def price_event(e, pricing):
         row = dict(row, **tier)
         if tier.get("assumed"):
             assumed = "; ".join(x for x in (assumed, tier["assumed"]) if x)
-    cost = (iu * row["input"] + cr * row["cache_read"] + cw5 * row["cache_write_5m"] + cw1 * row["cache_write_1h"] + out * row["output"]) / 1e6
-    nocache = ((iu + cr + cw5 + cw1) * row["input"] + out * row["output"]) / 1e6
+    cost = (iu * row["input"] + cr * row["cache_read"] + cw5 * row["cache_write_5m"] + cw1 * row["cache_write_1h"] + out * row["output"]) / TOKENS_PER_RATE_UNIT
+    nocache = ((iu + cr + cw5 + cw1) * row["input"] + out * row["output"]) / TOKENS_PER_RATE_UNIT
     return cost, nocache, priced_as, assumed
 
 
@@ -1485,11 +1452,12 @@ def account_source(AC):
     if sens == "account metadata":
         return "credential files"
     if any((v.get("emails") or v.get("orgs")) for v in (AC.get("accounts") or {}).values() if isinstance(v, dict)):
-        return "credential files, identifiable"
+        return "unspecified, identifiable"
     return "unspecified"
 
 
 def load_accounts(path):
+    check_account_map(path)
     if not path or not os.path.isfile(path):
         return None
     with open(path, encoding="utf-8") as fh:
@@ -1565,6 +1533,28 @@ def external_sort_csv(src, dst, header_line, chunk_rows=400000):
             pass
 
 
+def _report_events(patterns):
+    """Stream report inputs, omitting Claude placeholders and duplicate Goose requests."""
+    goose_report_seen = set()
+    for pat in patterns:
+        for p in sorted(glob.glob(pat)):
+            sys.stderr.write("reading %s\n" % p)
+            with open(p, "rb") as fh:
+                for raw in fh:
+                    try:
+                        e = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        continue
+                    if e.get("model") == "<synthetic>" and not e.get("total"):
+                        continue  # Claude Code placeholder rows, no API call behind them
+                    if e.get("tool") == "goose" and e.get("request_id"):
+                        key = (e.get("host"), e["request_id"])
+                        if key in goose_report_seen:
+                            continue
+                        goose_report_seen.add(key)
+                    yield e
+
+
 def cmd_report(a):
     _private_dir(a.out_dir)
     cols = ["ts", "date", "tool", "host", "session", "kind", "model", "effort", "entrypoint", "version", "cwd",
@@ -1598,46 +1588,30 @@ def cmd_report(a):
     }
     AC = load_accounts(a.accounts)
     n_events = 0
-    goose_report_seen = set()
     unsorted = os.path.join(a.out_dir, "all_events.unsorted.csv")
     with _private_open(unsorted, "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-        for pat in a.events:
-            for p in sorted(glob.glob(pat)):
-                sys.stderr.write("reading %s\n" % p)
-                with open(p, "rb") as fh:
-                    for raw in fh:
-                        try:
-                            e = json.loads(raw)
-                        except Exception:
-                            continue
-                        if e.get("model") == "<synthetic>" and not e.get("total"):
-                            continue  # Claude Code placeholder rows, no API call behind them
-                        if e.get("tool") == "goose" and e.get("request_id"):
-                            key = (e.get("host"), e["request_id"])
-                            if key in goose_report_seen:
-                                continue
-                            goose_report_seen.add(key)
-                        n_events += 1
-                        cost, nocache, priced_as, assumed = price_event(e, pricing)
-                        e["api_cost_usd"] = round(cost, 6)
-                        e["cost_if_uncached_usd"] = round(nocache, 6)
-                        e["cache_savings_usd"] = round(nocache - cost, 6)
-                        e["priced_as"] = priced_as
-                        acct, billing, conf = assign_account(e, AC)
-                        e["account"], e["billing"], e["account_confidence"] = acct, billing, conf
-                        if assumed:
-                            assumed_models[e.get("model") or "?"] = assumed
-                        w.writerow(e)
-                        for name, (keys, kf, d) in aggs.items():
-                            r = d[kf(e)]
-                            r["calls"] += 1
-                            for c in NUM:
-                                r[c] += e.get(c) or 0
-                            r["api_cost_usd"] += cost
-                            r["cost_if_uncached_usd"] += nocache
-                            r["cache_savings_usd"] += nocache - cost
-                            r["sessions"].add(e.get("session"))
+        for e in _report_events(a.events):
+            n_events += 1
+            cost, nocache, priced_as, assumed = price_event(e, pricing)
+            e["api_cost_usd"] = round(cost, EVENT_COST_DECIMALS)
+            e["cost_if_uncached_usd"] = round(nocache, EVENT_COST_DECIMALS)
+            e["cache_savings_usd"] = round(nocache - cost, EVENT_COST_DECIMALS)
+            e["priced_as"] = priced_as
+            acct, billing, conf = assign_account(e, AC)
+            e["account"], e["billing"], e["account_confidence"] = acct, billing, conf
+            if assumed:
+                assumed_models[e.get("model") or "?"] = assumed
+            w.writerow(e)
+            for _, kf, d in aggs.values():
+                r = d[kf(e)]
+                r["calls"] += 1
+                for c in NUM:
+                    r[c] += e.get(c) or 0
+                r["api_cost_usd"] += cost
+                r["cost_if_uncached_usd"] += nocache
+                r["cache_savings_usd"] += nocache - cost
+                r["sessions"].add(e.get("session"))
     # sort merged CSV by timestamp (first column) without holding it in memory: a Python external merge sort,
     # no shell involved (paths never become part of a command line)
     final = os.path.join(a.out_dir, "all_events.csv")

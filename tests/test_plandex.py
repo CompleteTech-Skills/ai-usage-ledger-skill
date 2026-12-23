@@ -10,9 +10,14 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+from urllib.parse import urlunsplit
+from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import collect_plandex as collector  # noqa: E402
+
+# Include complete userinfo to exercise rejection without using a real account or host.
+SYNTHETIC_DSN = urlunsplit(("postgres", f"fixture:{uuid4().hex}@db.invalid", "/usage", "", ""))
 
 
 def invocation(attempt="attempt-1", **overrides):
@@ -356,13 +361,14 @@ class PlandexTests(unittest.TestCase):
 
     def test_databases_and_credentials_are_never_discovered_or_opened(self):
         bad = copy.deepcopy(self.config)
-        bad["sources"][0]["dsn"] = "postgres://private:private@production/db"
+        bad["sources"][0]["dsn"] = SYNTHETIC_DSN
         with mock.patch.object(sqlite3, "connect", side_effect=AssertionError("must not connect")):
             with self.assertRaises(collector.CollectionError):
                 collector.load_config(self.config_file(bad))
         with mock.patch.object(collector, "read_file", side_effect=AssertionError("must not read")):
-            with self.assertRaises(collector.CollectionError):
-                collector.load_config(str(self.root / "credentials.json"))
+            for stem in ("credentials", "fixture-password-backup"):
+                with self.subTest(stem=stem), self.assertRaisesRegex(collector.CollectionError, "credential"):
+                    collector.load_config(self.root / f"{stem}.json")
 
     def test_remote_and_relative_paths_refused(self):
         for path in ("postgres://server/db", "https://host/usage.jsonl", "//server/export.jsonl", "\\\\server\\export.jsonl", "usage.jsonl"):

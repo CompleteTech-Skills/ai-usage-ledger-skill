@@ -18,6 +18,7 @@ env/
 ENV/
 !.env.example
 secrets.json
+*.claims.json
 *_secret.ini
 *_local.ini
 preview/

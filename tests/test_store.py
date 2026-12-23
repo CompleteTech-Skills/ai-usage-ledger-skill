@@ -26,6 +26,7 @@ sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, HERE)
 import ledger_store  # noqa: E402
 import make_fixtures  # noqa: E402
+from fixture_env import fixture_env  # noqa: E402
 
 OUT = os.path.join(HERE, "out")
 FX = os.path.join(HERE, "fixtures")
@@ -133,6 +134,8 @@ def check_precise_counts():
 
 
 def run(cmd, env=None, check=True):
+    if env is None:
+        env = fixture_env(os.path.join(OUT, "profile"))
     r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and r.returncode != 0:
         sys.stdout.write(r.stdout[-3000:])
@@ -142,9 +145,12 @@ def run(cmd, env=None, check=True):
 
 
 def check_cli(scan_dir):
-    home = os.path.join(OUT, "home")
-    shutil.rmtree(home, ignore_errors=True)
-    env = dict(os.environ, AI_USAGE_LEDGER_HOME=home)
+    with tempfile.TemporaryDirectory(prefix="ledger-store-") as home:
+        return _check_cli(scan_dir, home)
+
+
+def _check_cli(scan_dir, home):
+    env = fixture_env(home)
     py = sys.executable
     ledger = os.path.join(SCRIPTS, "ledger.py")
     run([py, ledger, "init", "--yes", "--set", "store.kind=json", "--set", "brand.name=Fixture Co", "--set", "detect.wsl=n", "--set", "detect.all_profiles=n", "--set", "workdir=" + os.path.join(OUT, "cli-work"),
@@ -283,7 +289,7 @@ def check_cli(scan_dir):
     # documents: every template renders with no ledger placeholder left; user-only placeholders may remain
     user_only = {"contract_id", "billing_period", "previous_value", "corrected_value", "cause", "affected_documents"}
     import re
-    idx = json.load(open(os.path.join(ROOT, "references", "template-index.json"), encoding="utf-8"))["templates"]
+    idx = json.load(open(os.path.join(ROOT, "assets", "template-index.json"), encoding="utf-8"))["templates"]
     bad = []
     for t in idx:
         outp = os.path.join(OUT, "docs", t["id"] + ".md")

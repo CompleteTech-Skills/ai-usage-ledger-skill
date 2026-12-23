@@ -288,6 +288,32 @@ class OpenHandsUsageTests(unittest.TestCase):
 
 
 class OpenHandsFileTests(unittest.TestCase):
+    def test_credential_file_cannot_be_exported_even_with_partial_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "auth.json", Path(tmp) / "out"
+            source.write_text(json.dumps(completion()))
+            with patch.object(os, "open", side_effect=AssertionError("must not open credentials")), \
+                    redirect_stderr(io.StringIO()) as stderr:
+                code = oh.main(["--completion-log", str(source), "--allow-partial",
+                                "--host", "h", "--conversation-id", "c", "--out-dir", str(output)])
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(stderr.getvalue()), {"error": "source_credential_path"})
+            self.assertFalse(output.exists())
+
+    @unittest.skipIf(os.name == "nt", "creating symlinks can require elevated privileges")
+    def test_credential_aliases_are_refused_before_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / "auth.json"
+            candidate.write_text("{}")
+            soft, hard = Path(tmp) / "linked.json", Path(tmp) / "alias.json"
+            soft.symlink_to(candidate)
+            os.link(candidate, hard)
+            with patch.object(os, "open", side_effect=AssertionError("must not open credentials")):
+                with self.assertRaisesRegex(oh.UsageError, "source_credential_path"):
+                    oh.load_source(soft)
+                with self.assertRaisesRegex(oh.UsageError, "source_not_file"):
+                    oh.load_source(hard)
+
     def test_strict_json_and_bounded_file_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "input.json"

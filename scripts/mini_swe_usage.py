@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Usage-only mini-SWE-agent records and a read-only, standard-library collector.
 
 No mini-SWE-agent import is required to scan. Counts are provider evidence, not
@@ -17,8 +18,9 @@ from typing import Any, Iterator
 SCHEMA = "mini-swe-agent-usage-1"
 TRAJECTORY = "mini-swe-agent-1.1"
 TOOL = "mini-swe-agent"
-MAX_FILE = 128 * 1024 * 1024
-MAX_LINE = 1024 * 1024
+MAX_FILE = 128 * 1024 * 1024  # bytes on disk
+MAX_LINE = 1024 * 1024  # decoded JSONL characters
+# Leave room for sums of input, output and cache counters in signed SQLite integers.
 MAX_COUNT = (2**63 - 1) // 8
 IDENTIFIER = re.compile(r"[A-Za-z0-9_./:@+ -]{1,256}\Z")
 STATES = {"response_received", "completed", "format_error", "cost_error", "cancelled", "post_response_error", "unknown"}

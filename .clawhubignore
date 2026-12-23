@@ -27,9 +27,10 @@ venv/
 env/
 ENV/
 
-.env
-.env.*
-secrets.json
+.env*
+*secret*.json
+*.claims.json
+accounts.json
 *_secret.ini
 *_local.ini
 *.tmp

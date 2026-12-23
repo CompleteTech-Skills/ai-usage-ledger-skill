@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from fixture_env import fixture_env
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import conversation_export as conversation  # noqa: E402
@@ -281,16 +283,19 @@ class ConversationExportTests(unittest.TestCase):
         data = conversation.gather([source])
         with self.assertRaises(FileExistsError):
             conversation.export(data, self.root)
-        for name in ("auth.json", "auth.json.gz", "credentials.json"):
-            with self.subTest(name=name), self.assertRaisesRegex(conversation.ConversationError, "credential"):
-                conversation.gather([self.root / name])
+        for stem in ("auth", "credentials"):
+            for suffix in (".json", ".json.gz"):
+                name = stem + suffix
+                with self.subTest(name=name), self.assertRaisesRegex(conversation.ConversationError, "credential"):
+                    conversation.gather([self.root / name])
         with mock.patch.object(conversation, "MAX_BYTES", 8), self.assertRaisesRegex(conversation.ConversationError, "limit"):
             conversation.gather([source])
 
     def test_no_network_ledger_mutation_or_transcript_in_stdout(self):
         source = self.source([{"role": "user", "content": "PRIVATE MESSAGE BODY"}])
         home = self.root / "ledger-home"
-        env = dict(os.environ, AI_USAGE_LEDGER_HOME=str(home))
+        env = fixture_env(self.root)
+        env["AI_USAGE_LEDGER_HOME"] = str(home)
         for action in ("list", "export"):
             command = [sys.executable, str(ROOT / "scripts/ledger.py"), "conversation", action, "--source", str(source)]
             if action == "export":
