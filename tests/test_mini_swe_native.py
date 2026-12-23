@@ -12,8 +12,10 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
+from fixture_env import fixture_env
 
 pytest.importorskip("minisweagent")
 pytest.importorskip("litellm")
@@ -32,6 +34,8 @@ import mini_swe_usage as usage  # noqa: E402
 
 BACKENDS = ["litellm", "litellm_textbased", "litellm_response", "openrouter", "openrouter_textbased",
             "openrouter_response", "portkey", "portkey_response", "requesty"]
+# A fresh marker for the localhost adapters doubles as a canary for accidental export.
+SYNTHETIC_API_KEY = f"synthetic-{uuid4().hex}"
 
 
 class SyntheticAPI(BaseHTTPRequestHandler):
@@ -110,12 +114,12 @@ def configured(backend, directory, base_url, **kwargs):
               "usage_export_dir": str(directory.resolve()), "usage_run_id": "synthetic-run", "usage_session_id": "synthetic-session",
               "cost_tracking": "ignore_errors", **kwargs}
     if backend.startswith("litellm"):
-        config["model_kwargs"] = {"api_base": base_url, "api_key": "synthetic-not-a-provider-key"}
+        config["model_kwargs"] = {"api_base": base_url, "api_key": SYNTHETIC_API_KEY}
     model = get_model(config=config)
     if backend.startswith(("openrouter", "requesty")):
         model._api_url = base_url + ("/responses" if "response" in backend else "/chat/completions")
     if backend.startswith("portkey"):
-        model.client = Portkey(api_key="synthetic-not-a-provider-key", base_url=base_url)
+        model.client = Portkey(api_key=SYNTHETIC_API_KEY, base_url=base_url)
     return model
 
 
@@ -146,7 +150,7 @@ def test_real_adapter_success_and_format_error(backend, bad_action, tmp_path, ap
     assert event["execution_status"] == ("format_error" if bad_action else "completed")
     assert server.state["attempts"] == 1
     assert "synthetic prompt" not in json.dumps(events)
-    assert "synthetic-not-a-provider-key" not in json.dumps(events)
+    assert SYNTHETIC_API_KEY not in json.dumps(events)
     serialized = model.serialize()["info"]["config"]
     assert serialized["model_type"] == "mini_swe_export.UsageModel"
     assert serialized["model"]["wrapped_model_class"].startswith("minisweagent.models.")
@@ -254,11 +258,14 @@ class TerminateAfterResponse(LitellmModel):
     def _calculate_cost(self, response):
         os._exit(19)
 model = usage_model(TerminateAfterResponse)(model_name="openai/gpt-4o-mini", usage_export_dir=os.environ["TEST_EXPORT"],
-    usage_provider="openai-compatible", model_kwargs={"api_base":os.environ["TEST_API_BASE"], "api_key":"synthetic"})
+    usage_provider="openai-compatible", model_kwargs={"api_base":os.environ["TEST_API_BASE"], "api_key":os.environ["TEST_MARKER"]})
 model.query([{"role":"user", "content":"synthetic"}])
 '''
-    result = subprocess.run([sys.executable, "-c", script], env={**os.environ, "TEST_EXPORT": str(tmp_path / "usage"),
-                            "TEST_API_BASE": base_url, "PYTHONPATH": str(ROOT / "scripts")}, capture_output=True)
+    env = fixture_env(tmp_path)
+    env.update(TEST_EXPORT=str(tmp_path / "usage"), TEST_API_BASE=base_url, TEST_MARKER=SYNTHETIC_API_KEY,
+               PYTHONPATH=str(ROOT / "scripts"), LITELLM_LOCAL_MODEL_COST_MAP="True", MSWEA_SILENT_STARTUP="1")
+    result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True)
     assert result.returncode == 19, result.stderr.decode()
     event = collected(tmp_path)[0]
     assert (event["total"], event["execution_status"]) == (120, "response_received")
+    assert SYNTHETIC_API_KEY not in json.dumps(event)

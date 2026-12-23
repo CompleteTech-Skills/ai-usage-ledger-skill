@@ -109,7 +109,7 @@ API-equivalent cost of a call = Σ tokens × list rate for that model, from `pri
 
 ### 2.4 Accounts and subscription attribution
 
-Accounts were identified from the credential files on each host. Codex rollouts record the billing plan on every call (`rate_limits.plan_type`) but not the account, so calls are attributed to accounts by ordered rules in `accounts.json`; each rule carries its evidence and a confidence level. A subscription month is counted only when the account recorded at least one call in that month.
+This study uses synthetic account labels and billing rules. Codex rollouts record the billing plan on every call (`rate_limits.plan_type`) but not the account, so calls are attributed to accounts by ordered rules in `accounts.json`; each rule carries its evidence and a confidence level. A subscription month is counted only when the account recorded at least one call in that month.
 
 | Account | Identity | Plan | Price | Evidence |
 |---|---|---|---|---|
@@ -354,7 +354,7 @@ The event-level dataset (`compiled/all_events.csv`, 13 rows, one per model call 
 | Cache hit rate | `cache_read ÷ (input_uncached + cache_read + cache_write)`. |
 | API-equivalent cost | Tokens × list price per token class, from `pricing.json`. |
 | Cache saving | `cost_if_uncached − api_cost`, where `cost_if_uncached` prices every prompt token at the input rate. |
-| Account | A login identified from a credential file; assigned to calls by the rules in accounts.json. |
+| Account | A billing identity assigned to calls by the rules in accounts.json. |
 | Usage-based | A call billed per token to a prepaid or metered org rather than covered by a subscription. |
 
 ## Appendix B. Package contents

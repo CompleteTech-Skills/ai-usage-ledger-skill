@@ -1,16 +1,14 @@
 """Synthetic package regressions; no specialist code or personal data is used."""
-import importlib.util
 import json
 import struct
+import sys
 import tempfile
 import unittest
 import zlib
 from pathlib import Path
 
-SPEC = importlib.util.spec_from_file_location("package", Path(__file__).resolve().parents[1] / "scripts/validate_package.py")
-assert SPEC and SPEC.loader
-package = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(package)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import validate_package as package  # noqa: E402
 
 
 def png_fixture():
@@ -71,7 +69,7 @@ class PackageContractTests(unittest.TestCase):
                 self.assertTrue(package.validate(self.root))
         self.manifest["entrypoints"] = ["scripts/render.py"]
         self.save()
-        for target in ("missing.md", "%2e%2e/outside", "//outside/file", "file:///etc/passwd", "file:example.md"):
+        for target in ("missing.md", "%2e%2e/outside", "//outside/file", "file:///outside.md", "file:example.md"):
             (self.root / "ONBOARDING.md").write_text(f"[Bad]({target})", encoding="utf-8")
             self.assertTrue(package.validate(self.root))
 

@@ -19,6 +19,10 @@ import muse_usage  # noqa: E402
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_MESSAGE = 65536
+MAX_REQUEST_ID_LENGTH = 256
+RATE_WINDOW_SECONDS = 60
+MAX_CALLS_PER_WINDOW = 120
+INVALID_REQUEST = -32600
 REPORTS = {
     "ledger_status": "Availability and recorded attempt count for approved Muse sources (no paths).",
     "ledger_usage_summary": "Observed token totals and missing-usage coverage for approved Muse sources.",
@@ -27,9 +31,11 @@ REPORTS = {
     "ledger_usage_by_session": "Observed usage grouped by source session identity (pseudonymous by default).",
     "ledger_cost_breakdown": "Existing ledger list-price estimates, provenance and separate gateway-reported charges.",
 }
-FILTERS = {key: {"type": "string", "maxLength": 256} for key in ("model", "provider", "session")}
+FILTERS = {key: {"type": "string", "maxLength": muse_usage.MAX_FILTER_LENGTH}
+           for key in ("model", "provider", "session")}
 FILTERS.update({key: {"type": "string", "pattern": r"^\d{4}-\d{2}-\d{2}$"} for key in ("since", "until")})
-FILTERS["limit"] = {"type": "integer", "minimum": 1, "maximum": 500, "default": 100}
+FILTERS["limit"] = {"type": "integer", "minimum": 1, "maximum": muse_usage.MAX_REPORT_LIMIT,
+                    "default": muse_usage.DEFAULT_REPORT_LIMIT}
 
 
 def result(value, error=False):
@@ -66,22 +72,23 @@ class Server:
     def handle(self, message):
         """A single bounded request. Errors never echo paths, SQL, data or exceptions."""
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+            return self.error(None, INVALID_REQUEST, "Invalid request")
         identity = message.get("id")
         has_id = "id" in message
-        if has_id and (type(identity) not in (str, int) or (isinstance(identity, str) and len(identity) > 256)):
-            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request ID"}}
+        if has_id and (type(identity) not in (str, int)
+                       or (isinstance(identity, str) and len(identity) > MAX_REQUEST_ID_LENGTH)):
+            return self.error(None, INVALID_REQUEST, "Invalid request ID")
         method = message.get("method")
         params = message.get("params", {})
         if not isinstance(method, str) or not isinstance(params, dict):
-            return self.error(identity, -32600, "Invalid request") if has_id else None
+            return self.error(identity, INVALID_REQUEST, "Invalid request") if has_id else None
         if not has_id:
             if method == "notifications/initialized" and self.initializing:
                 self.initialized = True
             return None
         if method == "initialize":
             if self.initializing:
-                return self.error(identity, -32600, "Already initialized")
+                return self.error(identity, INVALID_REQUEST, "Already initialized")
             requested = params.get("protocolVersion")
             if not isinstance(requested, str) or not isinstance(params.get("capabilities", {}), dict):
                 return self.error(identity, -32602, "Invalid initialization")
@@ -92,13 +99,13 @@ class Server:
         if method == "ping":
             return self.success(identity, {})
         if not self.initialized:
-            return self.error(identity, -32600, "Initialization is required")
+            return self.error(identity, INVALID_REQUEST, "Initialization is required")
         if method not in ("tools/list", "tools/call"):
             return self.error(identity, -32601, "Method not found")
         now = time.monotonic()
-        while self.calls and self.calls[0] < now - 60:
+        while self.calls and self.calls[0] < now - RATE_WINDOW_SECONDS:
             self.calls.popleft()
-        if len(self.calls) >= 120:
+        if len(self.calls) >= MAX_CALLS_PER_WINDOW:
             return self.error(identity, -32000, "Request limit exceeded")
         self.calls.append(now)
         try:
@@ -147,7 +154,7 @@ def serve(config, source, destination):
             break
         if len(raw) > MAX_MESSAGE:
             # Terminate rather than allocate or parse an unbounded line.
-            response = server.error(None, -32600, "Message too large")
+            response = server.error(None, INVALID_REQUEST, "Message too large")
             destination.write(json.dumps(response) + "\n")
             destination.flush()
             return 1

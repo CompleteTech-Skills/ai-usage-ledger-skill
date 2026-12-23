@@ -22,6 +22,9 @@ import zlib
 import safety
 
 MAX_BYTES = 128 * 1024 * 1024
+MAX_IDENTIFIER_CHARS = 1024
+SOURCE_DIGEST_CHARS = 16
+MIN_FENCE_LENGTH = 3
 ROLES = {"system", "developer", "user", "assistant", "tool", "function"}
 CONTENT_FIELDS = ("tool_calls", "function_call", "toolCalls", "thoughts", "attachments",
                   "images", "local_images", "refusal", "audio", "annotations", "citations",
@@ -44,7 +47,7 @@ def encode(value):
 
 
 def identifier(value):
-    return value if isinstance(value, str) and value and len(value) <= 1024 else None
+    return value if isinstance(value, str) and value and len(value) <= MAX_IDENTIFIER_CHARS else None
 
 
 def safe_path(value):
@@ -67,7 +70,7 @@ def read_source(value):
     path = safe_path(value)
     if safety.is_credential_file(str(path)):
         raise ConversationError("credential-like source files are refused")
-    name = path.name[:-3] if path.name.endswith(".gz") else path.name
+    name = path.name[:-len(".gz")] if path.name.endswith(".gz") else path.name
     if safety.is_credential_file(str(path.with_name(name))):
         raise ConversationError("credential-like source files are refused")
     suffix = Path(name).suffix.lower()
@@ -149,6 +152,18 @@ def message(row, role=None, content=None, kind="message"):
     return result
 
 
+def _nested_message(row, nested, typ):
+    """Keep the enclosing Claude or pi record's message identity."""
+    item = message(nested, nested.get("role") or typ)
+    if item is None:
+        return None
+    for key in ("uuid", "parentUuid", "parentId"):
+        if identifier(row.get(key)):
+            item["id" if key == "uuid" else key] = row[key]
+    item.setdefault("id", row.get("id"))
+    return item
+
+
 def parse_source(path, data, suffix, requested_tool, source_index):
     gaps, records = [], []
     if suffix in (".jsonl", ".ndjson"):
@@ -177,7 +192,7 @@ def parse_source(path, data, suffix, requested_tool, source_index):
             tool = "pi"
         else:
             tool = "messages"
-    fallback = "source-" + str(source_index) + "-" + hashlib.sha256(data).hexdigest()[:16]
+    fallback = "source-" + str(source_index) + "-" + hashlib.sha256(data).hexdigest()[:SOURCE_DIGEST_CHARS]
     session = fallback
     if tool == "codex":
         headers = [row.get("payload", {}) for row in objects if row.get("type") == "session_meta"]
@@ -246,16 +261,18 @@ def parse_source(path, data, suffix, requested_tool, source_index):
             if typ == "response_item":
                 if subtype == "message":
                     add(message(payload), row, index)
-                elif subtype in ("function_call", "custom_tool_call") or subtype.endswith("_call"):
+                    continue
+                if subtype.endswith("_call"):
                     content = {key: value for key, value in payload.items() if key not in ("id", "type")}
                     add(message(payload, "assistant", content, "tool_call"), row, index)
-                elif subtype in ("function_call_output", "custom_tool_call_output") or subtype.endswith("_call_output"):
+                elif subtype.endswith("_call_output"):
                     add(message(payload, "tool", payload.get("output", payload.get("content")), "tool_result"), row, index)
                 elif subtype == "reasoning":
                     add(message(payload, "assistant", {key: payload[key] for key in ("summary", "content") if key in payload}, "recorded_reasoning"), row, index)
                 else:
                     gaps.append({"source": source_index, "record": index, "code": "unsupported_response_item"})
-            elif typ == "event_msg" and subtype in ("user_message", "agent_message", "agent_reasoning"):
+                continue
+            if typ == "event_msg" and subtype in ("user_message", "agent_message", "agent_reasoning"):
                 add(message(payload, "user" if subtype == "user_message" else "assistant", payload.get("message", payload.get("text")),
                             "recorded_reasoning_event" if subtype == "agent_reasoning" else "ui_message"), row, index, mirror=True)
             elif typ == "event_msg" and subtype in CODEX_EVENTS:
@@ -278,13 +295,7 @@ def parse_source(path, data, suffix, requested_tool, source_index):
             nested = row.get("message")
             if isinstance(nested, dict) and (typ in ("user", "assistant", "message") or
                                             isinstance(nested.get("role"), str) and nested.get("role") in ROLES):
-                item = message(nested, nested.get("role") or typ)
-                if item is not None:
-                    for key in ("uuid", "parentUuid", "parentId"):
-                        if identifier(row.get(key)):
-                            item["id" if key == "uuid" else key] = row[key]
-                    item.setdefault("id", row.get("id"))
-                add(item, row, index, identifier(row.get("sessionId")))
+                add(_nested_message(row, nested, typ), row, index, identifier(row.get("sessionId")))
             elif typ in (CLAUDE_METADATA if tool == "claude-code" else PI_METADATA):
                 ignored[str(typ)] += 1
                 if typ == "summary" or "compact" in str(row.get("subtype", "")) or "compactMetadata" in row:
@@ -371,7 +382,7 @@ def markdown(document):
                   (content, "text") if isinstance(content, str) else
                   (json.dumps(content, ensure_ascii=False, indent=2, allow_nan=False), "json")]
         for body, language in blocks:
-            fence = "`" * max(3, 1 + max((len(x) for x in re.findall(r"`+", body)), default=0))
+            fence = "`" * max(MIN_FENCE_LENGTH, 1 + max((len(x) for x in re.findall(r"`+", body)), default=0))
             parts.extend([fence + language, body, fence, ""])
     parts.extend(["## Coverage notes", "", "```json", json.dumps(document["coverage"], indent=2), "```", ""])
     return "\n".join(parts)
@@ -393,9 +404,9 @@ def export(document, destination, output_format="both"):
     files["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     # Serialize everything before creating output; exclusive creation prevents
     # overwriting source files or prior exports.
-    out.mkdir(mode=0o700)
+    out.mkdir(mode=stat.S_IRWXU)
     for name, content in files.items():
-        fd = os.open(out / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = os.open(out / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, stat.S_IRUSR | stat.S_IWUSR)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(content)
             stream.flush()

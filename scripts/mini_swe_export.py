@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Opt-in native custom-model extension; never imported by the core scanner.
 
 Configure model_class=mini_swe_export.UsageModel and usage_export_dir explicitly.
@@ -8,6 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
+import stat
 import tempfile
 import time
 import uuid
@@ -25,7 +28,7 @@ _ACTIVE: ContextVar[dict | None] = ContextVar("mini_swe_usage_call", default=Non
 def write_snapshot(directory: Path, record: dict) -> None:
     """One private file per invocation, atomically replaced as status settles."""
     invocation = record["invocation_id"]
-    if not isinstance(invocation, str) or len(invocation) != 32 or any(c not in "0123456789abcdef" for c in invocation):
+    if not isinstance(invocation, str) or not re.fullmatch(r"[0-9a-f]{32}", invocation):
         raise ValueError("invalid usage invocation identity")
     if directory.is_symlink():
         raise OSError("usage directory became a symlink")
@@ -69,8 +72,8 @@ class UsageMixin:
                 raise ValueError("usage_export_dir must not traverse symlinks")
             if directory.exists() and not directory.is_dir():
                 raise ValueError("usage_export_dir must be a directory")
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.name != "nt" and directory.stat().st_mode & 0o077:
+            directory.mkdir(mode=stat.S_IRWXU, parents=True, exist_ok=True)
+            if os.name != "nt" and directory.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
                 raise ValueError("usage_export_dir must be private (mode 0700)")
             self._usage_dir = directory
         self._usage_versions = {}

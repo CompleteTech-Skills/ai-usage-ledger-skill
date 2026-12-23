@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
-import os
 import py_compile
 import re
 import shutil
@@ -36,7 +35,7 @@ DEFAULT_CLAWHUBIGNORE_PATTERNS = [
     "*.png", "*.jpg", "*.jpeg", "*.gif", "*.ico", "*.pdf", "*.docx", "*.ipynb", "*.ttf", "*.otf", "*.woff", "*.woff2",
     "preview/", "output/", "scans/", "compiled/", "reports/", "tests/fixtures/", "tests/out/",
     "__pycache__/", "*.py[cod]", "*$py.class", ".mypy_cache/", ".pytest_cache/", ".ruff_cache/",
-    ".venv/", "venv/", "env/", "ENV/", ".env", ".env.*", "secrets.json", "*_secret.ini", "*_local.ini", "*.tmp",
+    ".venv/", "venv/", "env/", "ENV/", ".env*", "*secret*.json", "*.claims.json", "accounts.json", "*_secret.ini", "*_local.ini", "*.tmp",
     ".DS_Store", "Thumbs.db", "desktop.ini",
 ]
 
@@ -114,9 +113,11 @@ def smoke_pipeline() -> None:
 
 def run_report_tests() -> None:
     for pattern in ("test_pricing.py", "test_scoped_report.py", "test_lifetime_reconciliation.py",
-                    "test_package_mini_swe.py", "test_goose*.py", "test_conversation_export.py"):
+                    "test_package_mini_swe.py", "test_goose*.py", "test_conversation_export.py",
+                    "test_account_claims.py", "test_ledger_sql.py", "test_office_publish_check.py",
+                    "test_parser_evidence.py", "test_claude_identity_evidence.py"):
         run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", pattern, "-v"])
-    print("pricing, scoped report and Goose native suites ok")
+    print("report, account, store, parser and publication suites ok")
 
 
 def run_fixture_suite() -> None:
@@ -126,14 +127,13 @@ def run_fixture_suite() -> None:
         sys.stderr.write(result.stderr)
         raise RuntimeError("parser fixture suite failed")
     print("fixture suite ok")
-    env = dict(os.environ, AI_USAGE_LEDGER_HOME=str(ROOT / "tests" / "out" / "home"))
-    result = subprocess.run([sys.executable, str(ROOT / "tests" / "test_store.py")], cwd=ROOT, capture_output=True, text=True, env=env)
+    result = subprocess.run([sys.executable, str(ROOT / "tests" / "test_store.py")], cwd=ROOT, capture_output=True, text=True)
     sys.stdout.write(result.stdout)
     if result.returncode != 0 or "STORE OK" not in result.stdout:
         sys.stderr.write(result.stderr)
         raise RuntimeError("store / onboarding suite failed")
     print("store suite ok")
-    result = subprocess.run([sys.executable, str(ROOT / "tests" / "test_security.py")], cwd=ROOT, capture_output=True, text=True, env=env)
+    result = subprocess.run([sys.executable, str(ROOT / "tests" / "test_security.py")], cwd=ROOT, capture_output=True, text=True)
     sys.stdout.write(result.stdout)
     if result.returncode != 0 or "SECURITY OK" not in result.stdout:
         sys.stderr.write(result.stderr)
@@ -255,7 +255,8 @@ def validate_clawhub_bundle() -> None:
         assert_dependency(openclaw, "pyyaml")
 
     patterns = ignore_patterns()
-    for required_pattern in ["*.png", "*.pdf", "*.docx", "*.ttf", "preview/", "output/", ".env", "*.tmp", "scans/", "compiled/", "reports/"]:
+    for required_pattern in ["*.png", "*.pdf", "*.docx", "*.ttf", "preview/", "output/", ".env*", "*secret*.json",
+                             "*.claims.json", "accounts.json", "*.tmp", "scans/", "compiled/", "reports/"]:
         if required_pattern not in patterns:
             raise RuntimeError(f".clawhubignore missing required pattern: {required_pattern}")
     candidate_files = publish_candidate_files(patterns)

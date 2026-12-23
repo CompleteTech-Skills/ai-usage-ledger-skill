@@ -30,7 +30,7 @@ All figures come from per-call usage records the tool wrote at request time (cla
 - **Replay:** a forked or spawned rollout starts with the parent's whole history copied in, re-stamped with the fork time, written as one burst (seen: 34,175 lines, 762 MB, 9 seconds). The copied lines include a second `session_meta` (the parent's) and every one of the parent's `token_count` events, byte-identical. Drop everything up to the first gap of more than 2 s between consecutive lines. A fixed time window is not enough.
 - `~/.codex/state_5.sqlite` `threads` table (class B): `id`, `rollout_path`, `tokens_used`, `model`, `cwd`, `source`/`thread_source`, `cli_version`, `created_at`. `tokens_used` for spawned threads includes the replayed parent history, so it is inflated the same way; older schemas lack `model`/`thread_source`.
 - `~/.codex/history.jsonl`: typed prompts (`session_id`, `ts` epoch seconds, `text`).
-- `~/.codex/auth.json`: `tokens.id_token` JWT claims `https://api.openai.com/auth` → `chatgpt_account_id`, `chatgpt_plan_type`, `organizations[].title`; `https://api.openai.com/profile` → `email`. Read claims only; never print tokens.
+- For account labels use per-host placeholders or operator-provided account rules. Consumer login files are excluded. A plan stamp alone cannot identify an account.
 - `logs_2.sqlite`, `thread_history_1.sqlite`: application logs and item projections, not usage counters.
 
 ## GitHub Copilot CLI (`~/.copilot/session-state/<id>/events.jsonl`)
@@ -102,10 +102,11 @@ Missing prices never discard tokens. Missing totals are labeled component sums;
 malformed totals never reconstruct prompt tokens by subtraction. Reasoning is
 already in output. Provider/model-scoped response IDs (or export UUIDs) deduplicate
 trajectory/export overlap and repeated ingestion; no-ID legacy records have
-explicitly weaker path-scoped guarantees. Generic sniffing excludes both mini
-formats so it cannot bypass consent or duplicate the dedicated parser.
+explicitly weaker path-scoped guarantees. Collection requires the operator's
+explicit approval of `mini_swe_roots`. The generic scanner skips recognised
+trajectory and usage export records. Only the dedicated parser emits their usage.
 
-See [mini-SWE-agent integration](mini-swe-agent.md) for the backend/version matrix,
+The mini-SWE-agent guide in the [reference index](../SKILL.md#references) covers the backend/version matrix,
 complete category mappings, partial-data flags, concurrency, failure paths,
 privacy, and reconciliation commands.
 
@@ -125,4 +126,4 @@ Class C snapshot-priced API estimates remain separate. Exports do not contain
 the immutable native ledger and are not billable input. Repeated scans reuse
 identities; growing sessions contribute only new usage rows. The bounded legacy
 JSONL first header is coverage-only, not a guessed final-session total or delta.
-See [Goose field mappings, versions, exclusions and privacy](goose.md).
+The Goose guide in the [reference index](../SKILL.md#references) details field mappings, versions, exclusions and privacy.

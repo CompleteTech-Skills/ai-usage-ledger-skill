@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Read native Goose usage without touching source databases or retaining transcripts.
 
 Audited contract: Goose 1.54.0, session schema 17. See references/goose.md.
@@ -25,8 +26,14 @@ from safety import is_credential_file
 SCHEMA_VERSION = 17
 TOKEN_COLUMNS = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "cache_write_tokens")
 USAGE_COLUMNS = ("id", "session_id", "created_timestamp", "model", *TOKEN_COLUMNS, "cost", "cost_source", "is_compaction")
-CAMEL_TOKENS = ("inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens")
+SESSION_COUNTERS = tuple("accumulated_" + key for key in TOKEN_COLUMNS) + ("accumulated_cost",)
 MAX_HEADER = 1024 * 1024
+MAX_SQLITE_INTEGER = 2**63 - 1
+HASH_BLOCK_BYTES = 1024 * 1024
+SNAPSHOT_ATTEMPTS = 3
+SNAPSHOT_TIMEOUT_SECONDS = 0.2
+NAMESPACE_HEX_CHARS = 24
+MAX_LABEL_CHARS = 256
 
 
 class SourceUnavailable(ValueError):
@@ -80,7 +87,7 @@ def split_root(spec: str) -> tuple[str, Path]:
         path, namespace = spec, ""
     elif not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", namespace):
         raise ValueError("Goose source namespace must be a plain identifier")
-    if not path or any(ord(ch) < 32 for ch in path) or ".." in path.replace("\\", "/").split("/"):
+    if not path or any(ch < " " for ch in path) or ".." in path.replace("\\", "/").split("/"):
         raise ValueError("Goose root must be an absolute path without controls or traversal")
     if is_credential_file(path):
         raise ValueError("Goose source cannot be a credential path")
@@ -88,18 +95,20 @@ def split_root(spec: str) -> tuple[str, Path]:
     if not root.is_absolute():
         raise ValueError("Goose root must be absolute")
     if not namespace:
-        namespace = "path-" + hashlib.sha256(os.path.normcase(str((root / "sessions.db" if root.is_dir() else root).resolve())).encode()).hexdigest()[:24]
+        database = root / "sessions.db" if root.is_dir() else root
+        canonical_path = os.path.normcase(str(database.resolve()))
+        namespace = "path-" + hashlib.sha256(canonical_path.encode()).hexdigest()[:NAMESPACE_HEX_CHARS]
     return namespace, root
 
 
-def _text(value, limit=256):
-    return value if isinstance(value, str) and 0 < len(value) <= limit and not any(ord(c) < 32 for c in value) else None
+def _text(value, limit=MAX_LABEL_CHARS):
+    return value if isinstance(value, str) and 0 < len(value) <= limit and not any(c < " " for c in value) else None
 
 
 def _count(value):
     if value is None:
         return None
-    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+    if type(value) is not int or not 0 <= value <= MAX_SQLITE_INTEGER:
         raise ValueError("invalid_token_count")
     return value
 
@@ -127,12 +136,12 @@ def _fingerprint(path, destination=None):
     # Opening the source with rb is deliberate: SQLite never opens the live path.
     with path.open("rb") as source:
         if destination is None:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
+            for block in iter(lambda: source.read(HASH_BLOCK_BYTES), b""):
                 digest.update(block)
         else:
-            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
             with os.fdopen(fd, "wb") as target:
-                for block in iter(lambda: source.read(1024 * 1024), b""):
+                for block in iter(lambda: source.read(HASH_BLOCK_BYTES), b""):
                     digest.update(block)
                     target.write(block)
     return digest.digest()
@@ -152,7 +161,7 @@ def snapshot(db: Path):
     with tempfile.TemporaryDirectory(prefix="ai-ledger-goose-") as directory:
         target = Path(directory) / "sessions.db"
         copied = [target, Path(str(target) + "-wal")]
-        for _ in range(3):
+        for _ in range(SNAPSHOT_ATTEMPTS):
             before = [_stamp(p) for p in sources]
             journal_before = _stamp(journal)
             if before[0] is None:
@@ -173,7 +182,7 @@ def snapshot(db: Path):
                 break
         else:
             raise SourceUnavailable("source_changed_retry")
-        conn = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        conn = sqlite3.connect(target.as_uri() + "?mode=ro", uri=True, timeout=SNAPSHOT_TIMEOUT_SECONDS)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA query_only=ON")
@@ -185,8 +194,13 @@ def snapshot(db: Path):
 
 
 def _columns(conn, table):
-    # table names are fixed here, not interpolated source metadata.
-    return {r[1] for r in conn.execute('PRAGMA table_info("%s")' % table)}
+    pragmas = {
+        "messages": "PRAGMA table_info(messages)",
+        "sessions": "PRAGMA table_info(sessions)",
+        "schema_version": "PRAGMA table_info(schema_version)",
+        "usage_ledger": "PRAGMA table_info(usage_ledger)",
+    }
+    return {r[1] for r in conn.execute(pragmas[table])}
 
 
 def _signature(row):
@@ -202,10 +216,28 @@ def _provider_evidence(conn, tables, rows):
     """
     if "messages" not in tables or not {"session_id", "message_id", "role", "metadata_json"} <= _columns(conn, "messages"):
         return {}
-    paths = ["inference.provider", "inference.resolvedModel", "inference.requestedModel", *["usage." + t for t in CAMEL_TOKENS], "usage.cost", "usage.costSource"]
-    extracts = ["json_extract(CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END, '$.%s')" % p for p in paths]
+    # Project only the provider and usage signature. The full metadata, message
+    # content and any other JSON fields stay inside SQLite.
+    sql = """
+        WITH assistant AS (
+            SELECT session_id, message_id,
+                   CASE WHEN json_valid(metadata_json) THEN metadata_json ELSE '{}' END AS metadata
+            FROM messages WHERE role='assistant'
+        )
+        SELECT session_id, message_id, json_extract(metadata, '$.inference.provider'),
+               json_extract(metadata, '$.inference.resolvedModel'),
+               json_extract(metadata, '$.inference.requestedModel'),
+               json_extract(metadata, '$.usage.inputTokens'),
+               json_extract(metadata, '$.usage.outputTokens'),
+               json_extract(metadata, '$.usage.totalTokens'),
+               json_extract(metadata, '$.usage.cacheReadTokens'),
+               json_extract(metadata, '$.usage.cacheWriteTokens'),
+               json_extract(metadata, '$.usage.cost'),
+               json_extract(metadata, '$.usage.costSource')
+        FROM assistant
+    """
     matches = defaultdict(list)
-    for record in conn.execute("SELECT session_id, message_id, " + ", ".join(extracts) + " FROM messages WHERE role='assistant'"):
+    for record in conn.execute(sql):
         sid, mid, provider, resolved, requested, *usage = record
         if not (_text(mid) and _text(provider) and _text(resolved or requested)):
             continue
@@ -220,16 +252,17 @@ def _provider_evidence(conn, tables, rows):
 
 
 def _session_counters(conn, namespace, columns):
-    selected = ["id"] + ["accumulated_" + k for k in TOKEN_COLUMNS if "accumulated_" + k in columns]
-    if "accumulated_cost" in columns:
-        selected.append("accumulated_cost")
+    # Older schemas lack some counters. Use only identifiers from our fixed
+    # allowlist, never a name supplied by the source database.
+    selected = [key for key in SESSION_COUNTERS if key in columns]
+    sql = " ".join(("SELECT", ", ".join(["id", *selected]), "FROM sessions"))
     result = []
-    for row in conn.execute("SELECT " + ", ".join(selected) + " FROM sessions"):
+    for row in conn.execute(sql):
         sid = _text(row["id"])
         if not sid:
             continue
         counters = {}
-        for key in selected[1:]:
+        for key in selected:
             try:
                 counters[key] = _cost(row[key]) if key.endswith("cost") else _count(row[key])
             except ValueError:
@@ -268,7 +301,11 @@ def _read_database(db, namespace, host):
                 version = None
         if version != SCHEMA_VERSION or "usage_ledger" not in tables or not set(USAGE_COLUMNS) <= _columns(conn, "usage_ledger"):
             return [], counters, {"status": "unsupported_schema", "schema_version": version, "not_billable": True}
-        rows = [dict(row) for row in conn.execute("SELECT " + ", ".join(USAGE_COLUMNS) + " FROM usage_ledger ORDER BY id")]
+        rows = [dict(row) for row in conn.execute("""
+            SELECT id, session_id, created_timestamp, model, input_tokens, output_tokens,
+                   total_tokens, cache_read_tokens, cache_write_tokens, cost, cost_source, is_compaction
+            FROM usage_ledger ORDER BY id
+        """)]
         provider_status = "available"
         try:
             providers = _provider_evidence(conn, tables, rows)
@@ -318,7 +355,7 @@ def _read_database(db, namespace, host):
             request_id = "goose:usage:" + hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
             provider = providers.get(_signature(row)) if not row["is_compaction"] else None
             events.append({
-                "tool": "goose", "host": host, "ts": ts, "date": ts[:10], "session": namespace + ":" + sid, "model": model,
+                "tool": "goose", "host": host, "ts": ts, "date": ts.partition("T")[0], "session": namespace + ":" + sid, "model": model,
                 "input_uncached": uncached, "cache_read": cr, "cache_write": cw,
                 "output": tokens["output_tokens"], "reasoning": 0, "total": total,
                 "request_id": request_id, "provider": provider,

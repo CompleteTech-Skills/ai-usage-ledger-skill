@@ -30,7 +30,13 @@ from decimal import Decimal, InvalidOperation
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import safety  # noqa: E402
 
-csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
+_MAX_CSV_FIELD = 2**31 - 1  # csv accepts a signed C long even on 64-bit Windows.
+csv.field_size_limit(min(sys.maxsize, _MAX_CSV_FIELD))
+
+_INGEST_BATCH_SIZE = 5_000
+_PROMPT_ID_CHARS = 500
+_LEGACY_ID_ALGORITHM = "sha1"
+_SHA256_HEX_LENGTH = hashlib.sha256().digest_size * 2
 
 EVENT_COLUMNS = ["id", "seq", "tool", "host", "ts", "date", "session", "model", "input_uncached", "cache_read", "cache_write",
                  "cache_write_5m", "cache_write_1h", "output", "reasoning", "total", "cwd", "kind", "plan", "entrypoint",
@@ -39,9 +45,26 @@ SESSION_COLUMNS = ["id", "tool", "host", "session", "file", "kind", "first_ts", 
                    "tool_calls", "bytes", "ingested_at"]
 PROMPT_COLUMNS = ["id", "tool", "host", "ts", "session", "cwd", "text", "ingested_at"]
 
+# Only schema constants enter the read statements. Callers choose a table by
+# lookup, never by formatting a table name or projection from external data.
+_READ_TABLE = {
+    table: " ".join(("SELECT", ", ".join(columns), "FROM", table))
+    for table, columns in (
+        ("events", EVENT_COLUMNS + ["extra"]),
+        ("sessions", SESSION_COLUMNS + ["extra"]),
+        ("prompts", PROMPT_COLUMNS),
+    )
+}
+
 
 def _sha(*parts):
-    return hashlib.sha1("|".join("" if p is None else str(p) for p in parts).encode("utf-8")).hexdigest()
+    """Keep the original deduplication keys so rescans do not duplicate historical rows."""
+    data = "|".join("" if p is None else str(p) for p in parts).encode("utf-8")
+    try:
+        digest = hashlib.new(_LEGACY_ID_ALGORITHM, data, usedforsecurity=False)
+    except TypeError:  # Python 3.8 predates the non-security keyword.
+        digest = hashlib.new(_LEGACY_ID_ALGORITHM, data)
+    return digest.hexdigest()
 
 
 def event_key(e):
@@ -160,7 +183,7 @@ def session_id(s):
 
 
 def prompt_id(p):
-    return _sha("prompt", p.get("tool"), p.get("host"), p.get("ts"), p.get("session"), (p.get("text") or "")[:500])
+    return _sha("prompt", p.get("tool"), p.get("host"), p.get("ts"), p.get("session"), (p.get("text") or "")[:_PROMPT_ID_CHARS])
 
 
 def now():
@@ -212,7 +235,7 @@ class Store:
                     for raw in fh:
                         try:
                             e = json.loads(raw)
-                        except Exception:
+                        except (ValueError, RecursionError):
                             continue
                         identity = _claude_local_identity(e)
                         key = event_key(e)
@@ -244,7 +267,7 @@ class Store:
                 batch = []
                 for (data,) in pending.execute("SELECT data FROM pending ORDER BY rowid"):
                     batch.append(json.loads(data))
-                    if len(batch) < 5000:
+                    if len(batch) < _INGEST_BATCH_SIZE:
                         continue
                     a, s = self._put_events(batch)
                     added += a
@@ -264,7 +287,7 @@ class Store:
             for raw in fh:
                 try:
                     s = json.loads(raw)
-                except Exception:
+                except (ValueError, RecursionError):
                     continue
                 s["id"] = session_id(s)
                 rows.append(s)
@@ -276,7 +299,7 @@ class Store:
             for raw in fh:
                 try:
                     p = json.loads(raw)
-                except Exception:
+                except (ValueError, RecursionError):
                     continue
                 p["id"] = prompt_id(p)
                 rows.append(p)
@@ -328,7 +351,7 @@ class SqliteStore(Store):
         for event in events:
             event = dict(event)
             fingerprint = event.get(fingerprint_field)
-            if not event.get("request_id") or not isinstance(fingerprint, str) or len(fingerprint) != 64:
+            if not event.get("request_id") or not isinstance(fingerprint, str) or len(fingerprint) != _SHA256_HEX_LENGTH:
                 raise ValueError("verified ingestion requires request identity and evidence fingerprint")
             if any(c not in "0123456789abcdef" for c in fingerprint):
                 raise ValueError("invalid evidence fingerprint")
@@ -408,14 +431,18 @@ class SqliteStore(Store):
         return {k: json.loads(v) for k, v in self.db.execute("SELECT key, value FROM prefs")}
 
     def counts(self):
-        return {t: self.db.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] for t in ("events", "sessions", "prompts", "runs")}
+        row = self.db.execute("""
+            SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM sessions),
+                   (SELECT COUNT(*) FROM prompts), (SELECT COUNT(*) FROM runs)
+        """).fetchone()
+        return dict(zip(("events", "sessions", "prompts", "runs"), row))
 
     def last_run(self):
         row = self.db.execute("SELECT meta FROM runs ORDER BY finished_at DESC LIMIT 1").fetchone()
         return json.loads(row[0]) if row else None
 
     def iter_events(self):
-        cur = self.db.execute("SELECT %s, extra FROM events ORDER BY ts" % ", ".join(EVENT_COLUMNS))
+        cur = self.db.execute(_READ_TABLE["events"] + " ORDER BY ts")
         for row in cur:
             e = dict(zip(EVENT_COLUMNS, row[:-1]))
             if row[-1]:
@@ -431,7 +458,7 @@ class SqliteStore(Store):
     def iter_table(self, table):
         cols = {"sessions": SESSION_COLUMNS, "prompts": PROMPT_COLUMNS}[table]
         has_extra = table == "sessions"
-        cur = self.db.execute("SELECT %s%s FROM %s" % (", ".join(cols), ", extra" if has_extra else "", table))
+        cur = self.db.execute(_READ_TABLE[table])
         for row in cur:
             d = dict(zip(cols, row[:len(cols)]))
             if has_extra and row[-1]:

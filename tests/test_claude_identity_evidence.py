@@ -1,18 +1,17 @@
 """Synthetic durable Claude identity and conservative legacy compatibility tests."""
 import copy
 import csv
-import importlib.util
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("identity_compiler", ROOT / "scripts/compile_ai_logs.py")
-compiler = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(compiler)
+sys.path.insert(0, str(ROOT / "scripts"))
+import compile_ai_logs as compiler  # noqa: E402
 import ledger_store as store  # noqa: E402
 from anonymize import Anonymizer  # noqa: E402
 

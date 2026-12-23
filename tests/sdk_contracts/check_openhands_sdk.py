@@ -23,15 +23,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "tests"))
+from fixture_env import fixture_env  # noqa: E402
+
 # Before SDK import: isolate any SDK caches/settings and disable optional tracing.
 HOME = tempfile.TemporaryDirectory(prefix="openhands-contract-home-")
 atexit.register(HOME.cleanup)
-os.environ.update(HOME=HOME.name, XDG_CONFIG_HOME=HOME.name, XDG_CACHE_HOME=HOME.name,
-                  OPENHANDS_SUPPRESS_BANNER="1", LITELLM_LOCAL_MODEL_COST_MAP="True",
+baseline = fixture_env(HOME.name)
+# This standalone test process allows no inherited provider or telemetry settings.
+os.environ.clear()
+os.environ.update(baseline, OPENHANDS_SUPPRESS_BANNER="1", LITELLM_LOCAL_MODEL_COST_MAP="True",
                   OTEL_SDK_DISABLED="true", DO_NOT_TRACK="1")
-for key in tuple(os.environ):
-    if key.startswith(("LMNR_", "OTEL_EXPORTER_")):
-        os.environ.pop(key)
 
 NETWORK_ATTEMPTS = []
 

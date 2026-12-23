@@ -19,7 +19,7 @@ The ledger is the evidence member of the CompleteTech LLC skill family. It suppl
 
 Use `python scripts/ledger.py conversation export --source <selected-transcript.jsonl> --out <new-directory>` to gather recorded messages and tool calls/results into private JSON and Markdown transcripts. `conversation list --source <file>` shows the sessions present. These explicit full-content operations leave usage capture settings and the ledger unchanged. See [supported formats, consent and coverage](references/conversation-export.md).
 
-[Onboarding](ONBOARDING.md) separates a safe fixture demonstration from real source onboarding. [BRANDING.md](BRANDING.md) describes presentation and downstream handoffs. The previous full README is preserved byte-for-byte in [REFERENCE.md](REFERENCE.md) for its catalog and examples; use the current **Before You Start** and **Core Workflow** in [SKILL.md](SKILL.md) for consent and operational boundaries. In particular, onboarding does not register a schedule: `schedule install` requires its own operator consent.
+[Onboarding](ONBOARDING.md) separates a safe fixture demonstration from real source onboarding. [BRANDING.md](BRANDING.md) describes presentation and downstream handoffs. See [REFERENCE.md](REFERENCE.md) for the catalog and examples. Use the current **Before You Start** and **Core Workflow** in [SKILL.md](SKILL.md) for consent and operational boundaries. In particular, onboarding does not register a schedule: `schedule install` requires its own operator consent.
 
 ## Muse Mesh integration
 
@@ -117,7 +117,13 @@ Carry evidence, source coverage, price snapshot, attribution confidence, artifac
 
 ## Runtime permissions and network boundary
 
-Read the complete disclosure in [SKILL.md](SKILL.md) before personal onboarding. The skill retains a durable local ledger and chosen output files. Prompt capture, credential-derived account claims, identifiable accounts, raw-log archiving, other profiles/drives, WSL and named SSH hosts are separate opt-ins. Credential tokens and keys must not be retained or published.
+Read the complete disclosure in [SKILL.md](SKILL.md) before personal onboarding. The skill retains a durable local ledger and chosen output files. Prompt capture, account labels, identifiable details, raw-log archiving, other profiles and drives, WSL and named SSH hosts each require separate consent.
+
+### Account setup and migration
+
+The ledger uses host placeholders by default. To attribute usage, edit the private `accounts.json` or supply a [reviewed account labels file](references/discovery.md#account-attribution-without-login-files) at onboarding. A separate opt-in controls retention of email addresses and organisation names. Never supply passwords, keys or provider login files.
+
+The old `accounts.from_credentials=y` and `--read-credentials` options are retired. Saved settings no longer trigger login-file reads. Review existing account maps for historical personal information. Repeating onboarding with unchanged preferences keeps your edits. Changing the labels file path or identifiability setting creates a private backup before replacing the draft.
 
 SSH operation is not network-free: for explicitly selected hosts, the existing implementation transfers the scanner and retrieves scan outputs using SSH/SCP. Generated pages are self-contained by default; explicitly enabling external resources can cause the viewer's browser to fetch remote resources. The manifest therefore records `operator-selected-hosts`, not a blanket local-only permission grant.
 

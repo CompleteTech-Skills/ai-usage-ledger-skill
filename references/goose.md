@@ -91,7 +91,7 @@ label. Unrecognizable hand-edited files are not certified Goose inputs.
 Disable Goose for a run with `ledger.py run --skip-tools goose`. For a manually
 maintained manifest, remove its `goose_roots` and any old `generic_roots` entries
 labelled `goose`. Disabling collection does not delete already stored events.
-Do not turn on extra profile, credential, raw-log or scheduling opt-ins merely
+Do not turn on extra profile, account claims, raw-log or scheduling opt-ins merely
 to test this integration.
 
 ## Field mapping and attribution
@@ -215,7 +215,7 @@ python scripts/validate_package.py
 python scripts/validate_quality.py
 ```
 
-The fixture builder is `tests/goose_fixtures.py`; see [fixture notes](../tests/README.goose.md).
+The fixture builder is `tests/goose_fixtures.py`. The [reference index](../SKILL.md#references) links to the Goose fixture notes.
 The E2E test runs the actual scanner and SQLite, JSON and CSV stores. It checks
 one initial native record, a zero-add replay, one additional record as the session
 grows, query results, existing snapshot pricing, report generation and native

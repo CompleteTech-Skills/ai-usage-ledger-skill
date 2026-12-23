@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Inventory previous installations and read usage from selected local mounts."""
 
 from contextlib import contextmanager
@@ -61,7 +62,7 @@ $volumes = @(Get-CimInstance Win32_Volume -ErrorAction Stop | Where-Object Drive
 ConvertTo-Json -Compress -InputObject @($volumes | Select-Object DriveLetter,DeviceID,FileSystem,Capacity)
 """
     result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-                            capture_output=True, check=True, timeout=20)
+                            capture_output=True, check=True, timeout=safety.INVENTORY_TIMEOUT_SECONDS)
     return json.loads(result.stdout.decode("utf-8-sig"))
 
 

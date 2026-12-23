@@ -1,0 +1,18 @@
+[
+  {
+    "host": "workstation",
+    "tool": "codex",
+    "account": "research",
+    "plan": "Example subscription",
+    "monthly_usd": 20,
+    "billing": "subscription"
+  },
+  {
+    "host": "workstation",
+    "tool": "claude-code",
+    "account": "team",
+    "plan": "Example metered plan",
+    "monthly_usd": 0,
+    "billing": "usage-based"
+  }
+]

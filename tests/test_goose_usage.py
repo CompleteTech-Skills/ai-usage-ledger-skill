@@ -414,12 +414,18 @@ class GooseTests(unittest.TestCase):
         for spec in ("relative", "../sessions", "bad namespace=" + str(self.db), str(self.root / "auth.json"), "x=" + str(self.root) + "/../outside"):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 goose.split_root(spec)
-        secret = self.db.parent / "credentials.jsonl"
-        secret.write_text(PRIVATE, encoding="utf-8")
+        # Scan the directory so the legacy export filter actually encounters both files.
+        blocked = self.db.parent / "fixture-credentials-export.jsonl"
+        blocked.write_text(PRIVATE, encoding="utf-8")
+        allowed = self.db.parent / "legacy.jsonl"
+        allowed.write_text(json.dumps(export_header(sid="legacy-session")) + "\n", encoding="utf-8")
         invocation(self.conn)
         with mock.patch.object(goose, "_legacy_header", wraps=goose._legacy_header) as reader:
-            self.collect()
-        reader.assert_not_called()
+            events, info = goose.collect(str(self.db.parent), "fixture-host")
+        reader.assert_called_once_with(allowed)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(info["errors"], 0)
+        self.assertEqual([entry["session"] for entry in info["legacy"]], ["legacy-session"])
 
     @unittest.skipIf(os.name == "nt", "Windows symlink privilege is not assumed")
     def test_symlink_database_is_not_followed(self):
@@ -431,14 +437,17 @@ class GooseTests(unittest.TestCase):
 
 class DiscoveryTests(unittest.TestCase):
     def test_cross_platform_paths_and_overrides(self):
-        self.assertEqual(goose.candidate_roots("/home/u", "linux", {}), ["/home/u/.local/share/goose/sessions"])
-        self.assertEqual(goose.candidate_roots("/Users/u", "darwin", {}), ["/Users/u/.local/share/goose/sessions"])
-        self.assertEqual(goose.candidate_roots("/Users/u", "darwin", {"XDG_DATA_HOME": "/volume/data"}), ["/volume/data/goose/sessions"])
+        home = "/synthetic/profile"
+        windows_home = r"C:\synthetic\profile"
+        for platform in ("linux", "darwin"):
+            with self.subTest(platform=platform):
+                self.assertEqual(goose.candidate_roots(home, platform, {}), [home + "/.local/share/goose/sessions"])
+        self.assertEqual(goose.candidate_roots(home, "darwin", {"XDG_DATA_HOME": "/volume/data"}), ["/volume/data/goose/sessions"])
         self.assertEqual(goose.candidate_roots("/u", "linux", {"GOOSE_PATH_ROOT": "/isolated", "XDG_DATA_HOME": "/ignored"}), ["/isolated/data/sessions"])
         self.assertEqual(goose.candidate_roots("/u", "linux", {"GOOSE_PATH_ROOT": "relative", "XDG_DATA_HOME": "relative"}), ["/u/.local/share/goose/sessions"])
-        self.assertEqual(goose.candidate_roots(r"C:\Users\u", "win32", {}), [r"C:\Users\u\AppData\Roaming\Block\goose\data\sessions"])
-        self.assertEqual(goose.candidate_roots(r"C:\Users\u", "win32", {"APPDATA": r"D:\Roaming"}), [r"D:\Roaming\Block\goose\data\sessions"])
-        self.assertEqual(goose.candidate_roots(r"C:\Users\u", "win32", {"GOOSE_PATH_ROOT": r"D:\Goose"}), [r"D:\Goose\data\sessions"])
+        self.assertEqual(goose.candidate_roots(windows_home, "win32", {}), [windows_home + r"\AppData\Roaming\Block\goose\data\sessions"])
+        self.assertEqual(goose.candidate_roots(windows_home, "win32", {"APPDATA": r"D:\Roaming"}), [r"D:\Roaming\Block\goose\data\sessions"])
+        self.assertEqual(goose.candidate_roots(windows_home, "win32", {"GOOSE_PATH_ROOT": r"D:\Goose"}), [r"D:\Goose\data\sessions"])
 
     def test_detection_respects_profile_env_scope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -462,7 +471,8 @@ class DiscoveryTests(unittest.TestCase):
 
     def test_detected_goose_has_only_an_unknown_billing_placeholder(self):
         host = {"name": "fixture-host", "kind": "local", "goose_roots": ["/synthetic/goose"]}
-        with mock.patch.object(detect_hosts, "read_codex_account", side_effect=AssertionError("credential read")), mock.patch.object(detect_hosts, "read_claude_account", side_effect=AssertionError("credential read")):
+        with mock.patch("builtins.open", side_effect=AssertionError("unexpected file read")), \
+                mock.patch("io.open", side_effect=AssertionError("unexpected file read")):
             accounts = detect_hosts.draft_accounts([host])
         rule = next(r for r in accounts["rules"] if r["when"].get("tool") == "goose")
         self.assertEqual(rule["when"], {"tool": "goose", "host": "fixture-host"})
@@ -478,7 +488,8 @@ class DiscoveryTests(unittest.TestCase):
     def test_remote_scanner_stages_native_module(self):
         with tempfile.TemporaryDirectory() as tmp:
             host = {"name": "fixture", "kind": "ssh", "ssh": "user@example.invalid", "remote_tmp": "/tmp/ai-ledger-fixture", "python": "python3", "goose_roots": ["/synthetic/sessions"]}
-            with mock.patch.object(run_pipeline, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            result = subprocess.CompletedProcess([], 0, stdout="/tmp/ai-ledger-fixture/ai-usage-ledger-abc123xy\n")
+            with mock.patch.object(run_pipeline, "run", return_value=result) as run:
                 run_pipeline.scan_host(host, tmp)
             self.assertTrue(any(any(str(arg).endswith("/goose_usage.py") for arg in call.args[0]) for call in run.call_args_list))
 

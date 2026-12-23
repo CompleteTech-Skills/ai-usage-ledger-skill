@@ -20,7 +20,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import safety  # noqa: E402
 
 BRAND = {"accent": "#1E3A8A", "ink": "#0F172A", "soft": "#EEF2FF", "muted": "#64748B", "border": "#E2E8F0", "zebra": "#F8FAFC",
-         "name": "CompleteTech", "eyebrow": "COMPLETETECH LLC", "contact": "complete.tech · Timothy.Gregg@complete.tech"}
+         "name": "CompleteTech", "eyebrow": "COMPLETETECH LLC", "contact": "complete.tech · user@example.com"}
+
+PREVIEW_GAP_PX = 16
 
 
 # --------------------------------------------------------------------------- Markdown -> blocks
@@ -94,15 +96,37 @@ def build_pdf(md, cfg, out_path):
     margin = 0.85 * inch
     avail = W - 2 * margin
     st = {
-        "h1": ParagraphStyle("h1", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=ink, spaceAfter=10, spaceBefore=4),
-        "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=accent, spaceBefore=12, spaceAfter=6),
-        "h3": ParagraphStyle("h3", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=ink, spaceBefore=8, spaceAfter=4),
+        "h1": ParagraphStyle("h1", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=ink, spaceAfter=10, spaceBefore=4, keepWithNext=True),
+        "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=accent, spaceBefore=12, spaceAfter=6, keepWithNext=True),
+        "h3": ParagraphStyle("h3", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=ink, spaceBefore=8, spaceAfter=4, keepWithNext=True),
         "p": ParagraphStyle("p", fontName="Helvetica", fontSize=9.6, leading=13.5, textColor=ink, spaceAfter=6),
         "li": ParagraphStyle("li", fontName="Helvetica", fontSize=9.6, leading=13.5, textColor=ink),
         "cell": ParagraphStyle("cell", fontName="Helvetica", fontSize=8.6, leading=11, textColor=ink),
         "cellh": ParagraphStyle("cellh", fontName="Helvetica-Bold", fontSize=8.6, leading=11, textColor=colors.white),
         "quote": ParagraphStyle("quote", fontName="Helvetica-Oblique", fontSize=9.6, leading=13.5, textColor=muted, leftIndent=12, spaceAfter=6),
     }
+
+    def make_table(rows):
+        ncol = max(len(r) for r in rows)
+        rows = [r + [""] * (ncol - len(r)) for r in rows]
+        numeric = [all(re.fullmatch(r"[\s$€£%+\-.,0-9×x]*", r[c]) for r in rows[1:]) for c in range(ncol)]
+        data = [[Paragraph(inline(c), st["cellh"]) for c in rows[0]]]
+        for r in rows[1:]:
+            data.append([Paragraph(inline(c), ParagraphStyle("cr", parent=st["cell"], alignment=2 if numeric[ci] else 0)) for ci, c in enumerate(r)])
+        widths = [max(len(re.sub(r"\*\*|`", "", r[c])) for r in rows) for c in range(ncol)]
+        tot = float(sum(widths)) or 1.0
+        colw = [max(0.7 * inch, avail * (w / tot)) for w in widths]
+        scale = avail / sum(colw)
+        colw = [w * scale for w in colw]
+        t = Table(data, colWidths=colw, repeatRows=1, hAlign="LEFT")
+        style = [("BACKGROUND", (0, 0), (-1, 0), accent), ("LINEBELOW", (0, 0), (-1, -1), 0.4, border), ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                 ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5)]
+        for ri in range(1, len(data)):
+            if ri % 2 == 0:
+                style.append(("BACKGROUND", (0, ri), (-1, ri), zebra))
+        t.setStyle(TableStyle(style))
+        return t
+
     story = []
     for blk in parse_blocks(md):
         kind = blk[0]
@@ -116,34 +140,13 @@ def build_pdf(md, cfg, out_path):
         elif kind == "ul":
             story.append(ListFlowable([ListItem(Paragraph(inline(x), st["li"]), leftIndent=12) for x in blk[1]], bulletType="bullet", start="•", leftIndent=14, bulletFontSize=8))
             story.append(Spacer(1, 6))
-        elif kind == "table":
-            rows = blk[1]
-            if not rows:
-                continue
-            ncol = max(len(r) for r in rows)
-            rows = [r + [""] * (ncol - len(r)) for r in rows]
-            numeric = [all(re.fullmatch(r"[\s$€£%+\-.,0-9×x]*", r[c]) for r in rows[1:]) for c in range(ncol)]
-            data = [[Paragraph(inline(c), st["cellh"]) for c in rows[0]]]
-            for r in rows[1:]:
-                data.append([Paragraph(inline(c), ParagraphStyle("cr", parent=st["cell"], alignment=2 if numeric[ci] else 0)) for ci, c in enumerate(r)])
-            widths = [max(len(re.sub(r"\*\*|`", "", r[c])) for r in rows) for c in range(ncol)]
-            tot = float(sum(widths)) or 1.0
-            colw = [max(0.7 * inch, avail * (w / tot)) for w in widths]
-            scale = avail / sum(colw)
-            colw = [w * scale for w in colw]
-            t = Table(data, colWidths=colw, repeatRows=1, hAlign="LEFT")
-            style = [("BACKGROUND", (0, 0), (-1, 0), accent), ("LINEBELOW", (0, 0), (-1, -1), 0.4, border), ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                     ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4), ("LEFTPADDING", (0, 0), (-1, -1), 5), ("RIGHTPADDING", (0, 0), (-1, -1), 5)]
-            for ri in range(1, len(data)):
-                if ri % 2 == 0:
-                    style.append(("BACKGROUND", (0, ri), (-1, ri), zebra))
-            t.setStyle(TableStyle(style))
-            story.append(t)
+        elif kind == "table" and blk[1]:
+            story.append(make_table(blk[1]))
             story.append(Spacer(1, 8))
 
     logo = cfg.get("logo")
     logo_reader = None
-    if logo:
+    if logo and os.path.isfile(logo):
         try:
             logo_reader = ImageReader(logo)
         except Exception:
@@ -231,6 +234,20 @@ def build_docx(md, cfg, out_path):
         if pos < len(text):
             par.add_run(text[pos:])
 
+    def add_table(rows):
+        ncol = max(len(r) for r in rows)
+        t = d.add_table(rows=len(rows), cols=ncol)
+        t.style = "Light Grid Accent 1"
+        for ri, r in enumerate(rows):
+            for ci in range(ncol):
+                cell = t.cell(ri, ci)
+                cell.text = ""
+                add_runs(cell.paragraphs[0], r[ci] if ci < len(r) else "")
+                if ri == 0:
+                    for run in cell.paragraphs[0].runs:
+                        run.bold = True
+        d.add_paragraph()
+
     for blk in parse_blocks(md):
         kind = blk[0]
         if kind == "h":
@@ -248,22 +265,8 @@ def build_docx(md, cfg, out_path):
         elif kind == "ul":
             for item in blk[1]:
                 add_runs(d.add_paragraph(style="List Bullet"), item)
-        elif kind == "table":
-            rows = blk[1]
-            if not rows:
-                continue
-            ncol = max(len(r) for r in rows)
-            t = d.add_table(rows=len(rows), cols=ncol)
-            t.style = "Light Grid Accent 1"
-            for ri, r in enumerate(rows):
-                for ci in range(ncol):
-                    cell = t.cell(ri, ci)
-                    cell.text = ""
-                    add_runs(cell.paragraphs[0], r[ci] if ci < len(r) else "")
-                    if ri == 0:
-                        for run in cell.paragraphs[0].runs:
-                            run.bold = True
-            d.add_paragraph()
+        elif kind == "table" and blk[1]:
+            add_table(blk[1])
     d.core_properties.title = cfg.get("title") or ""
     d.core_properties.author = cfg.get("name") or BRAND["name"]
     d.save(str(out_path))
@@ -274,13 +277,13 @@ def montage(pdf_path, png_path, scale=1.6, max_pages=2):
     from PIL import Image
     pdf = pdfium.PdfDocument(str(pdf_path))
     pages = [pdf[i].render(scale=scale).to_pil() for i in range(min(len(pdf), max_pages))]
-    w = sum(p.width for p in pages) + 16 * (len(pages) - 1)
+    w = sum(p.width for p in pages) + PREVIEW_GAP_PX * (len(pages) - 1)
     h = max(p.height for p in pages)
     out = Image.new("RGB", (w, h), (226, 232, 240))
     x = 0
     for p in pages:
         out.paste(p, (x, 0))
-        x += p.width + 16
+        x += p.width + PREVIEW_GAP_PX
     out.save(str(png_path))
 
 

@@ -335,13 +335,13 @@
     "codex": {
       "name": "ChatGPT Pro (20x)",
       "monthly_usd": 200,
-      "source": "~/.codex/auth.json chatgpt_plan_type=pro; $200/mo tier per openai.com pricing 2026"
+      "source": "Example based on 2026 OpenAI pricing for ChatGPT Pro 20x. Confirm the plan and monthly charge against the account's billing statement."
     },
     "claude-code": {
       "name": "Claude Max 20x",
       "monthly_usd": 200,
-      "source": "~/.claude/.credentials.json rateLimitTier=default_claude_max_20x"
+      "source": "Template assumption for Claude Max 20x. Confirm the plan and monthly charge against the account's billing statement."
     }
   },
-  "_note_openclaw": "OpenClaw sessions on train call Anthropic/OpenAI/Ollama directly with API keys (or local Ollama), so their API-equivalent cost is real spend, not covered by a subscription."
+  "_note_openclaw": "For OpenClaw sessions, confirm the provider and billing arrangement before attributing spend. API-equivalent costs are estimates. Local models may have no per-token charge."
 }

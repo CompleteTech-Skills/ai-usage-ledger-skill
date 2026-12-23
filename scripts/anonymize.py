@@ -8,7 +8,7 @@ anonymize.py - make a ledger publishable without exposing who, where or what.
 
 What is replaced (deterministically, keyed on the salt so re-runs agree and outsiders cannot reverse it):
 
-  host names          -> host-01, host-02 ... (order of first appearance is NOT used; the label comes from the hash)
+  host names          -> host-<6 hex>
   session ids         -> 12-hex digest
   request ids         -> 12-hex digest
   working directories -> project-<8 hex> (the directory name itself is dropped)
@@ -30,6 +30,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -46,9 +47,16 @@ KEEP = {"tool", "model", "ts", "date", "kind", "plan", "billing", "account_confi
 _PATHY = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\|/|~[\\/]|\.{1,2}[\\/])|[\\/].*[\\/]")
 _EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 
+# Stable published label widths, in hex digits. Reusing a salt must reproduce
+# the same labels and joins across reports.
+_LABEL_HEX = 6
+_PATH_HEX = 8
+_ID_HEX = 12
+_SALT_BYTES = 16
+
 
 def make_salt():
-    return secrets.token_hex(16)
+    return secrets.token_hex(_SALT_BYTES)
 
 
 class Anonymizer:
@@ -65,20 +73,20 @@ class Anonymizer:
     def host(self, v):
         if not v:
             return v
-        out = "host-" + self._h("host", v, 6)
+        out = "host-" + self._h("host", v, _LABEL_HEX)
         self.map["hosts"][v] = out
         return out
 
     def session(self, v):
-        return self._h("session", v, 12) if v else v
+        return self._h("session", v, _ID_HEX) if v else v
 
     def request_id(self, v):
-        return self._h("request", v, 12) if v else v
+        return self._h("request", v, _ID_HEX) if v else v
 
     def cwd(self, v):
         if not v:
             return v
-        out = "project-" + self._h("cwd", v.rstrip("/\\").lower(), 8)
+        out = "project-" + self._h("cwd", v.rstrip("/\\").lower(), _PATH_HEX)
         self.map["cwds"][v] = out
         return out
 
@@ -87,16 +95,16 @@ class Anonymizer:
         if not isinstance(v, str) or field in KEEP or not v:
             return v
         if _PATHY.search(v) or "://" in v:
-            return "path-" + self._h("path", v.lower(), 8)
+            return "path-" + self._h("path", v.lower(), _PATH_HEX)
         if _EMAIL.search(v):
-            return _EMAIL.sub(lambda m: "user-" + self._h("email", m.group(0).lower(), 6), v)
+            return _EMAIL.sub(lambda m: "user-" + self._h("email", m.group(0).lower(), _LABEL_HEX), v)
         return v
 
     def account(self, key):
         if not key or key in ("unattributed",):
             return key
         prefix = key.split(":", 1)[0] if ":" in key else "acct"
-        out = "%s:acct-%s" % (prefix, self._h("account", key, 6))
+        out = "%s:acct-%s" % (prefix, self._h("account", key, _LABEL_HEX))
         self.map["accounts"][key] = out
         return out
 
@@ -131,9 +139,9 @@ class Anonymizer:
         if e.get("response_id"):
             e["response_id"] = self.request_id(e["response_id"])
         if e.get("request_namespace"):
-            e["request_namespace"] = self._h("namespace", e["request_namespace"], 12)
+            e["request_namespace"] = self._h("namespace", e["request_namespace"], _ID_HEX)
         for key, pseudonym in (("observed_sessions", self.session),
-                               ("usage_ids", lambda v: self._h("usage", v, 12))):
+                               ("usage_ids", lambda v: self._h("usage", v, _ID_HEX))):
             if key not in e:
                 continue
             values = e[key]
@@ -215,7 +223,7 @@ class Anonymizer:
                 import safety
                 safety.write_private(self.map_path, json.dumps(self.map, indent=2, sort_keys=True))
             except ImportError:  # standalone use outside the skill directory
-                fd = os.open(self.map_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                fd = os.open(self.map_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, stat.S_IRUSR | stat.S_IWUSR)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     json.dump(self.map, fh, indent=2, sort_keys=True)
 
@@ -249,9 +257,12 @@ def main():
     if a.inp:
         print("rows:", anonymize_jsonl(an, a.inp, a.out, a.kind))
     elif a.accounts:
+        if _safety is None:
+            ap.error("Account anonymisation requires the bundled safety.py")
+        _safety.check_account_map(a.accounts)
         with open(a.accounts, encoding="utf-8") as fh:
             AC = json.load(fh)
-        with (_safety.private_open(a.out, "w") if _safety is not None else open(a.out, "w", encoding="utf-8")) as fh:
+        with _safety.private_open(a.out, "w") as fh:
             json.dump(an.accounts(AC), fh, indent=2)
         print("accounts anonymised")
     elif a.inventory:

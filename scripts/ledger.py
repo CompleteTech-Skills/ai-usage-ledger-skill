@@ -42,8 +42,12 @@ import detect_hosts  # noqa: E402
 import ledger_archive  # noqa: E402
 import ledger_store  # noqa: E402
 import schedule  # noqa: E402
+from safety import check_account_map, check_path, clean_for_terminal, private_account_name, private_account_path  # noqa: E402
 
 CONFIG_VERSION = 3  # 2: detect.wsl defaults off (implicit True withdrawn unless detect.explicit); 3: manifest/consent reconciled with detect.wsl
+SALT_BYTES = 16
+BYTES_PER_GB = 1_000_000_000
+HOST_SUMMARY_CHARS = 400
 
 
 def home_dir():
@@ -54,6 +58,10 @@ def config_path():
     return os.path.join(home_dir(), "config.json")
 
 
+def _check_accounts_path(cfg):
+    check_account_map(cfg.get("accounts_path"))
+
+
 def load_config():
     p = config_path()
     if not os.path.isfile(p):
@@ -62,6 +70,7 @@ def load_config():
     safety.refuse_if_shared(p, "ledger config")
     with open(p, encoding="utf-8") as fh:
         cfg = migrate_config(json.load(fh))
+    _check_accounts_path(cfg)
     if cfg.pop("_reconcile_wsl", False):
         # whatever version wrote this home: when WSL discovery is off, the manifest must hold no WSL host. Prune
         # them; only when that actually changes the scanned scope is a scheduled consent set aside.
@@ -127,11 +136,18 @@ def local_tz_name():
     return "UTC"
 
 
-def run(cmd, **kw):
-    sys.stderr.write("$ %s\n" % " ".join(cmd))
-    r = subprocess.run(cmd, **kw)
+def run(cmd):
+    """Only launch this checkout's reporting and pipeline scripts with the current interpreter."""
+    if not isinstance(cmd, list) or len(cmd) < 2 or cmd[0] != sys.executable or cmd[1] not in (
+        os.path.join(HERE, "run_pipeline.py"), os.path.join(HERE, "compile_ai_logs.py")
+    ):
+        raise SystemExit("unexpected ledger command")
+    argv = [check_path(arg, "argument") for arg in cmd]
+    display = clean_for_terminal(" ".join(argv))
+    sys.stderr.write("$ %s\n" % display)
+    r = subprocess.run(argv)
     if r.returncode != 0:
-        raise SystemExit("command failed (%d): %s" % (r.returncode, " ".join(cmd)))
+        raise SystemExit("command failed (%d): %s" % (r.returncode, display))
 
 
 # ----------------------------------------------------------------------------
@@ -175,7 +191,7 @@ QUESTIONS = [
     ("timezone", "Timezone for time-of-day analysis", lambda c: c["timezone"], None),
     ("detect.all_profiles", "Also scan other user profiles and other drives on this machine? (y/n)", lambda c: "y" if c["detect"]["all_profiles"] else "n", ["y", "n"]),
     ("detect.wsl", "Probe WSL distros on Windows? (y/n)", lambda c: "y" if c["detect"]["wsl"] else "n", ["y", "n"]),
-    ("accounts.from_credentials", "Read credential files (auth.json, .claude.json) to label accounts with their plan? Tokens are never kept. (y/n)", lambda c: "y" if c["accounts"]["from_credentials"] else "n", ["y", "n"]),
+    ("accounts.claims_path", "Account labels file (*.claims.json, no tokens or keys, none for placeholders)", lambda c: c["accounts"]["claims_path"] or "none", None),
     ("accounts.identifiable", "Keep e-mail addresses and organisation names in accounts.json? (n = pseudonymous account ids only) (y/n)", lambda c: "y" if c["accounts"]["identifiable"] else "n", ["y", "n"]),
     ("anonymize.on_every_run", "Also build an anonymised copy for publication on every run? (y/n)", lambda c: "y" if c["anonymize"]["on_every_run"] else "n", ["y", "n"]),
     ("prompts.capture", "Record the text of your prompts (what you typed to each agent) in the store, so `query prompts` can search it? n keeps counts and tokens only. (y/n)", lambda c: "y" if c["prompts"]["capture"] else "n", ["y", "n"]),
@@ -196,8 +212,8 @@ def default_config():
         "pricing_path": os.path.join(home_dir(), "pricing.json"), "accounts_path": os.path.join(home_dir(), "accounts.json"),
         "report_config_path": os.path.join(home_dir(), "report_config.json"), "manifest_path": os.path.join(home_dir(), "manifest.json"),
         "package_prefix": "AI_Usage_Ledger", "extra_hosts": [],
-        "accounts": {"from_credentials": False, "identifiable": False},
-        "anonymize": {"on_every_run": False, "salt": secrets.token_hex(16)},
+        "accounts": {"claims_path": "", "identifiable": False},
+        "anonymize": {"on_every_run": False, "salt": secrets.token_hex(SALT_BYTES)},
         "prompts": {"capture": False},  # prompt text is an explicit opt-in; counts and tokens never need it
         "archive": {"raw_logs": False, "compress": True, "path": os.path.join(home_dir(), "archive")},
         "schedule": {"frequency": "none", "time": "03:00", "weekday": "mon", "install": False, "installed_at": None},
@@ -210,36 +226,48 @@ def prompt_capture(cfg):
 
 
 def set_dotted(cfg, key, value):
+    section, dot, field = key.partition(".")
+    enabled = value in ("y", "yes", "true", True)
     if key == "brand.preset":
         if value and value != "none":
             cfg["branding"] = brand_preset(value)
         else:
             cfg["branding"] = dict(DEFAULT_BRAND, explicit=cfg["branding"].get("explicit", False))
             cfg["branding"].pop("preset", None)
-    elif key.startswith("brand."):
-        cfg["branding"][key[6:]] = value
+        return
+    if section == "brand" and dot:
+        cfg["branding"][field] = value
         cfg["branding"]["explicit"] = True  # the operator chose this; unattended defaults never set it
-    elif key == "store.kind":
+        return
+    if key == "store.kind":
         cfg["store"]["kind"] = value
         cfg["store"]["path"] = os.path.join(home_dir(), {"sqlite": "ledger.sqlite", "json": "ledger-json", "csv": "ledger-csv"}[value])
-    elif key.startswith("detect."):
-        cfg["detect"][key[7:]] = value in ("y", "yes", "true", True)
+        return
+    if section == "detect" and dot:
+        cfg["detect"][field] = enabled
         cfg["detect"]["explicit"] = True
-    elif key in ("accounts.from_credentials", "accounts.identifiable"):
-        cfg.setdefault("accounts", {"from_credentials": False, "identifiable": False})[key[9:]] = value in ("y", "yes", "true", True)
-        cfg["accounts"]["explicit"] = True
-    elif key == "anonymize.on_every_run":
-        cfg.setdefault("anonymize", {"salt": secrets.token_hex(16)})["on_every_run"] = value in ("y", "yes", "true", True)
-    elif key == "prompts.capture":
-        cfg.setdefault("prompts", {})["capture"] = value in ("y", "yes", "true", True)
-    elif key in ("archive.raw_logs", "archive.compress"):
-        cfg.setdefault("archive", {"path": os.path.join(home_dir(), "archive")})[key[8:]] = value in ("y", "yes", "true", True)
-    elif key == "archive.path":
-        cfg.setdefault("archive", {})["path"] = value
-    elif key == "schedule.install":
+        return
+    if key in ("accounts.claims_path", "accounts.identifiable", "accounts.from_credentials"):
+        accounts = cfg.setdefault("accounts", {"claims_path": "", "identifiable": False})
+        if field == "claims_path":
+            accounts[field] = os.path.abspath(os.path.expanduser(value)) if value and value != "none" else ""
+        else:
+            accounts[field] = enabled
+        accounts["explicit"] = True
+        return
+    if key == "anonymize.on_every_run":
+        cfg.setdefault("anonymize", {"salt": secrets.token_hex(SALT_BYTES)})["on_every_run"] = enabled
+        return
+    if key == "prompts.capture":
+        cfg.setdefault("prompts", {})["capture"] = enabled
+        return
+    if key in ("archive.raw_logs", "archive.compress", "archive.path"):
+        cfg.setdefault("archive", {"path": os.path.join(home_dir(), "archive")})[field] = value if field == "path" else enabled
+        return
+    if key == "schedule.install":
         sys.stderr.write("schedule.install is ignored: onboarding never registers a scheduled task; run `ledger.py schedule install` and confirm there.\n")
-    elif key.startswith("schedule."):
-        cfg.setdefault("schedule", {})[key[9:]] = value
+    elif section == "schedule" and dot:
+        cfg.setdefault("schedule", {})[field] = value
     else:
         cfg[key] = value
 
@@ -259,14 +287,18 @@ def check_archive_path(cfg):
     arc = cfg.get("archive") or {}
     ap_ = arc.get("path") or ""
     if arc.get("raw_logs") and os.path.isdir(ap_) and os.listdir(ap_) and not os.path.exists(os.path.join(ap_, ".ai-usage-ledger-archive")) and not ledger_archive.Archive._is_legacy_archive(ap_):
-        raise SystemExit("archive.path %s already holds other files; choose an empty or new directory dedicated to the archive (it is what `remove everything` deletes)" % ap_)
+        raise SystemExit("archive.path %s already holds other files; choose an empty or new directory dedicated to the archive (uninstalling the ledger deletes that directory)" % ap_)
 
 
 def migrate_config(cfg):
     """Add keys introduced after the config was written, so older homes keep working."""
-    if "accounts" not in cfg:
-        cfg["accounts"] = {"from_credentials": False, "identifiable": False, "explicit": False}  # legacy home: preference never chosen
-    cfg.setdefault("anonymize", {"on_every_run": False, "salt": secrets.token_hex(16)})
+    accounts = cfg.setdefault("accounts", {"explicit": False})  # legacy home: preference never chosen
+    if accounts.pop("from_credentials", False):
+        sys.stderr.write("accounts.from_credentials was retired. Existing accounts.json is retained. "
+                         "Use init --set accounts.claims_path=FILE.claims.json for new account labels.\n")
+    accounts.setdefault("claims_path", "")
+    accounts.setdefault("identifiable", False)
+    cfg.setdefault("anonymize", {"on_every_run": False, "salt": secrets.token_hex(SALT_BYTES)})
     cfg.setdefault("prompts", {"capture": False})  # pre-1.5.8 home: prompt text was never consented to, so it stays off
     cfg.setdefault("archive", {"raw_logs": False, "compress": True, "path": os.path.join(home_dir(), "archive")})
     cfg.setdefault("schedule", {"frequency": "none", "time": "03:00", "weekday": "mon", "installed_at": None})
@@ -285,7 +317,23 @@ def migrate_config(cfg):
     return cfg
 
 
-def onboard(args):
+def _account_draft_reason(cfg, previous, fresh):
+    """Keep manually edited rules and avoid reopening a claims file on unrelated init runs."""
+    if fresh or not os.path.isfile(cfg["accounts_path"]):
+        return "for a new ledger"
+    if any(cfg["accounts"][key] != previous[key] for key in ("claims_path", "identifiable")):
+        return "because the account preferences changed"
+    if not previous.get("explicit", True):
+        try:
+            with open(cfg["accounts_path"], encoding="utf-8") as fh:
+                if "_sensitivity" not in json.load(fh):
+                    return "because it predates account preferences"
+        except (ValueError, OSError) as ex:
+            raise SystemExit("Cannot review the existing accounts.json. Check it before onboarding.") from ex
+    return None
+
+
+def onboard(args, previous_store=None):
     cfg = load_config() if not args.reinit else None
     fresh = cfg is None
     cfg = migrate_config(cfg or default_config())
@@ -300,21 +348,33 @@ def onboard(args):
         print("\nAI usage ledger — onboarding. Press Enter to accept a default.\n")
         for key, prompt, current, choices in QUESTIONS:
             set_dotted(cfg, key, ask(prompt, current(cfg), choices))
-    check_archive_path(cfg)  # before detection, credential reads or any file is written
+    check_archive_path(cfg)  # before detection, claims import or any file is written
+    _check_accounts_path(cfg)
+    acc_pref = cfg["accounts"]
+    if acc_pref.pop("from_credentials", False):
+        raise SystemExit("accounts.from_credentials was retired. Use --set accounts.claims_path=FILE.claims.json "
+                         "with account labels only, or omit it for placeholders. Never supply tokens or keys.")
     # detection
     print("\nDetecting agent logs on this machine%s..." % (" and its WSL distros" if cfg["detect"]["wsl"] and detect_hosts.IS_WIN else ""))
     hosts, notes = detect_hosts.detect_hosts(all_profiles=cfg["detect"]["all_profiles"], probe_wsl=cfg["detect"]["wsl"])
     for h in hosts:
-        print("  [%s] %s" % (h["name"], "; ".join(h.get("_found", []))[:400]))
+        print("  [%s] %s" % (h["name"], "; ".join(h.get("_found", []))[:HOST_SUMMARY_CHARS]))
     for n in notes:
         print("  note:", n)
-    acc_pref = cfg.setdefault("accounts", {"from_credentials": False, "identifiable": False})
-    accounts = detect_hosts.draft_accounts(hosts, read_credentials=acc_pref.get("from_credentials", False), identifiable=acc_pref.get("identifiable", False))
+    reason = _account_draft_reason(cfg, prev_accounts_pref, fresh)
+    if reason:
+        try:
+            accounts = detect_hosts.draft_accounts(hosts, claims_path=acc_pref["claims_path"], identifiable=acc_pref["identifiable"])
+        except ValueError as ex:
+            raise SystemExit("Invalid account labels file: %s" % ex) from ex
+        if interactive:
+            print("\nAccounts drafted (%s):" % ("operator-supplied labels" if acc_pref["claims_path"] else "placeholders"))
+            for k, v in accounts["accounts"].items():
+                if v.get("provider") in ("openai", "anthropic"):
+                    print("  %-28s %-34s %s" % (k, v.get("label"), v.get("plan")))
+    else:
+        print("Account preferences unchanged. Keeping existing accounts.json without importing labels.")
     if interactive:
-        print("\nAccounts drafted (%s):" % ("from credential files" if acc_pref.get("from_credentials") else "placeholders; credential files were not read"))
-        for k, v in accounts["accounts"].items():
-            if v.get("provider") in ("openai", "anthropic"):
-                print("  %-28s %-34s %s" % (k, v.get("label"), v.get("plan")))
         extra = ask("Add an SSH host to scan? (user@host or blank)", "")
         while extra:
             cfg["extra_hosts"].append({"name": extra.split("@")[-1].split(".")[0], "kind": "ssh", "ssh": extra, "python": "python3",
@@ -322,49 +382,45 @@ def onboard(args):
             extra = ask("Add another SSH host? (user@host or blank)", "")
     # write files (owner-only: they name accounts, hosts and what will be executed)
     import safety
+    if previous_store and os.path.exists(previous_store):
+        # Validate the claims input before moving any existing store on reinit.
+        moved = previous_store.rstrip("/\\") + ".before-reinit-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        shutil.move(previous_store, moved)
+        print("previous store kept at %s" % moved)
     safety.private_dir(home_dir())
     if fresh or not os.path.isfile(cfg["pricing_path"]):
         with open(os.path.join(SKILL, "templates", "pricing.json"), encoding="utf-8") as fh:
             safety.write_private(cfg["pricing_path"], fh.read())
-    acc_now = cfg.get("accounts") or {}
-    pref_changed = {k: v for k, v in acc_now.items() if k != "explicit"} != {k: v for k, v in prev_accounts_pref.items() if k != "explicit"}
-    legacy_draft = False
-    if os.path.isfile(cfg["accounts_path"]) and not prev_accounts_pref.get("explicit", True):
-        try:
-            with open(cfg["accounts_path"], encoding="utf-8") as fh:
-                legacy_draft = "_sensitivity" not in json.load(fh)  # drafted before the preference existed: credential-derived by default
-        except Exception:
-            legacy_draft = False
-    acc_now["explicit"] = True  # after onboarding the preference is a decision, whether typed, set or accepted as default
-    if fresh or not os.path.isfile(cfg["accounts_path"]) or args.reinit:
+    acc_pref["explicit"] = True  # after onboarding the preference is a decision, whether typed, set or accepted as default
+    if reason:
+        backup = None
+        if os.path.isfile(cfg["accounts_path"]):
+            backup = cfg["accounts_path"] + ".before-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+            with open(cfg["accounts_path"], "rb") as src, safety.private_open(backup, "xb") as out:
+                shutil.copyfileobj(src, out)
         write_json_private(cfg["accounts_path"], accounts)
-    elif pref_changed or legacy_draft:
-        backup = cfg["accounts_path"] + ".before-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-        shutil.copy(cfg["accounts_path"], backup)
-        write_json_private(cfg["accounts_path"], accounts)
-        print("accounts.json redrafted %s; the previous file is kept at %s" % ("because the credential preferences changed" if pref_changed else "under the credential preference now on record (it predated that preference)", backup)),
+        if backup:
+            print("accounts.json redrafted %s; the previous file is kept at %s" % (reason, backup))
     write_manifest(cfg, hosts)
     write_report_config(cfg)
     if fresh or not cfg.get("initialized_at"):
         cfg["initialized_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    cfg.setdefault("accounts", {"from_credentials": False, "identifiable": False})
-    cfg.setdefault("anonymize", {"on_every_run": False, "salt": secrets.token_hex(16)})
-    cfg.setdefault("archive", {"raw_logs": False, "compress": True, "path": os.path.join(home_dir(), "archive")})
-    cfg.setdefault("schedule", {"frequency": "none", "time": "03:00", "weekday": "mon", "install": False, "installed_at": None})
     save_config(cfg)
     sch = cfg["schedule"]
     sch.pop("install", None)
     if sch.get("frequency", "none") != "none":
         print("Scheduled refresh preference saved (%s at %s). Nothing was registered: onboarding never installs persistence. "
               "When you are ready, run `python3 scripts/ledger.py schedule install`; it shows exactly what will run and asks you to confirm "
-              "(remove later with `schedule remove`)." % (sch["frequency"], sch.get("time")))
+              "(to cancel later, run ledger.py schedule remove)." % (sch["frequency"], sch.get("time")))
     st = ledger_store.Store.open(cfg["store"]["kind"], cfg["store"]["path"])
     for k, v in cfg.items():
         st.set_pref(k, v)
     st.close()
     print("\nSaved preferences to %s" % config_path())
     print("Store: %s at %s" % (cfg["store"]["kind"], cfg["store"]["path"]))
-    print("Manifest: %s (%d hosts)  Accounts: %s  Pricing: %s" % (cfg["manifest_path"], len(hosts) + len(cfg["extra_hosts"]), cfg["accounts_path"], cfg["pricing_path"]))
+    host_count = len(hosts) + len(cfg["extra_hosts"])
+    print("Manifest: %s (%d %s)  Accounts: %s  Pricing: %s" %
+          (cfg["manifest_path"], host_count, "host" if host_count == 1 else "hosts", cfg["accounts_path"], cfg["pricing_path"]))
     print("Next: python3 scripts/ledger.py run")
 
 
@@ -450,7 +506,7 @@ def do_run(args):
         # a scheduled run may only do what was consented to: no host re-detection, no one-shot options, and the
         # complete manifest, the flags actually passed and the schedule must still hash to the consented configuration
         args.no_detect = True
-        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan") if getattr(args, n, None)]
+        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan") if vars(args).get(n)]
         if one_shot:
             raise SystemExit("scheduled run refused: one-shot options are not allowed under --scheduled (%s)" % ", ".join("--" + n.replace("_", "-") for n in one_shot))
         sch = cfg.get("schedule") or {}
@@ -538,7 +594,7 @@ def build_anonymized(cfg, st, work, py, pipeline):
     """A second compiled/ + reports/ tree under <workdir>/anonymized with hosts, projects and accounts pseudonymised."""
     salt = cfg.setdefault("anonymize", {}).get("salt")
     if not salt:
-        salt = cfg["anonymize"]["salt"] = secrets.token_hex(16)
+        salt = cfg["anonymize"]["salt"] = secrets.token_hex(SALT_BYTES)
         save_config(cfg)
     an = anonymize.Anonymizer(salt, os.path.join(home_dir(), "anonymize-map.json"))  # the map is written 0600 by the anonymiser
     root = os.path.join(work, "anonymized")
@@ -627,7 +683,7 @@ def do_status(args):
             ar = ledger_archive.Archive(arc["path"], compress=arc.get("compress", True))
             s_ = ar.status()
             ar.close()
-            print("archive:  %s files, %.2f GB original, %.2f GB on disk at %s" % (sum(h["files"] for h in s_["hosts"]), sum(h["bytes_original"] for h in s_["hosts"]) / 1e9, s_["bytes_on_disk"] / 1e9, arc["path"]))
+            print("archive:  %s files, %.2f GB original, %.2f GB on disk at %s" % (sum(h["files"] for h in s_["hosts"]), sum(h["bytes_original"] for h in s_["hosts"]) / BYTES_PER_GB, s_["bytes_on_disk"] / BYTES_PER_GB, arc["path"]))
         except Exception as ex:
             print("archive:  enabled, not readable yet (%s)" % ex)
     else:
@@ -649,7 +705,7 @@ def do_export(args):
     if args.anonymize:
         if args.table == "prompts":
             raise SystemExit("prompts are never exported anonymised; they contain the user's own text")
-        an = anonymize.Anonymizer(cfg.setdefault("anonymize", {}).get("salt") or secrets.token_hex(16))
+        an = anonymize.Anonymizer(cfg.setdefault("anonymize", {}).get("salt") or secrets.token_hex(SALT_BYTES))
         rows = (an.event(e) for e in st.iter_events()) if args.table == "events" else (an.session_row(s) for s in st.iter_table("sessions"))
         n = ledger_store.export_rows(rows, args.table, args.format, args.out)
     else:
@@ -703,17 +759,109 @@ def do_archive(args):
     if cfg is None:
         raise SystemExit("not initialised; run init first")
     arc = cfg.get("archive") or {}
-    cmd = [sys.executable, os.path.join(HERE, "ledger_archive.py"), "--archive", arc.get("path") or os.path.join(home_dir(), "archive")]
+    root = check_path(arc.get("path") or os.path.join(home_dir(), "archive"), "archive directory")
+    options = ["--archive", root]
     if not arc.get("compress", True):
-        cmd.append("--no-compress")
-    return subprocess.run(cmd + args.rest).returncode
+        options.append("--no-compress")
+    return subprocess.run([sys.executable, os.path.join(HERE, "ledger_archive.py"), *options, *args.rest]).returncode
 
 
 def do_query(args):
     return subprocess.run([sys.executable, os.path.join(HERE, "ledger_query.py")] + args.rest).returncode
 
 
-IDENTITY_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+# Try each local part once, even in a long unbroken run of document text.
+IDENTITY_RE = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+")
+DOCX_MAX_BYTES = 32 * 1024 * 1024
+DOCX_MAX_MEMBERS = 512
+DOCX_MAX_XML_BYTES = 8 * 1024 * 1024
+DOCX_MAX_XML_DEPTH = 128
+MIN_PDF_CHARS = 20
+MIN_SUBSTRING_CHARS = 4
+SNIPPET_CONTEXT = 30
+SNIPPET_CHARS = 140
+DISPLAY_PATH_CHARS = 300
+
+
+def _docx_xml_text(payload):
+    """Extract Word runs without a DOM. Reject DTDs before any entity declarations can be evaluated."""
+    from io import StringIO
+    from xml.parsers import expat
+
+    text = StringIO()
+    metadata = StringIO()
+    elements = []
+
+    def reject_declaration(*args):
+        raise ValueError("DTD and entity declarations are not supported in Office XML")
+
+    def start(name, attrs):
+        if len(elements) >= DOCX_MAX_XML_DEPTH:
+            raise ValueError("excessive Office XML nesting")
+        elements.append(name.rsplit(":", 1)[-1])
+        for key, value in attrs.items():
+            if key.rsplit(":", 1)[-1] in ("author", "Target", "instr"):
+                metadata.write(value + "\n")
+
+    def end(name):
+        if elements.pop() == "p":
+            text.write("\n")
+
+    def characters(data):
+        if elements and elements[-1] in ("t", "delText", "instrText"):
+            # Word can split an identifier across adjacent runs in the same paragraph.
+            text.write(data)
+        elif data.strip():
+            metadata.write(data + "\n")
+
+    parser = expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = reject_declaration
+    parser.EntityDeclHandler = reject_declaration
+    parser.ExternalEntityRefHandler = reject_declaration
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = characters
+    parser.buffer_text = True
+    parser.Parse(payload, True)
+    return text.getvalue(), metadata.getvalue()
+
+
+def _docx_text(path):
+    """Bound both the ZIP input and all expanded XML, including headers, properties and links."""
+    import zipfile
+
+    lines = []
+    remaining = DOCX_MAX_BYTES
+    with open(path, "rb") as source:
+        if os.fstat(source.fileno()).st_size > DOCX_MAX_BYTES:
+            raise ValueError("oversized DOCX file")
+        with zipfile.ZipFile(source) as archive:
+            members = archive.infolist()
+            if len(members) > DOCX_MAX_MEMBERS:
+                raise ValueError("excessive DOCX part count")
+            names = {member.filename.casefold() for member in members}
+            if len(names) != len(members) or "word/document.xml" not in names:
+                raise ValueError("missing or ambiguous DOCX parts")
+            for member in members:
+                name = member.filename.casefold()
+                if private_account_name(name):
+                    raise ValueError("private account input in DOCX")
+                if not name.endswith((".xml", ".rels")):
+                    continue
+                if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                    raise ValueError("unsupported DOCX compression")
+                if member.file_size > min(DOCX_MAX_XML_BYTES, remaining):
+                    raise ValueError("oversized Office XML")
+                with archive.open(member) as part:
+                    payload = part.read(member.file_size + 1)
+                if len(payload) != member.file_size:
+                    raise ValueError("inconsistent Office XML size")
+                remaining -= len(payload)
+                text, metadata = _docx_xml_text(payload)
+                if name == "word/document.xml" and not text.strip():
+                    raise ValueError("DOCX has no extractable document text")
+                lines.extend((text, metadata))
+    return "\n".join(lines)
 
 
 def publish_check(target, accounts_path=None, extra_terms=()):
@@ -722,10 +870,11 @@ def publish_check(target, accounts_path=None, extra_terms=()):
     # each term is a compiled pattern: identifiers need boundaries so an 8-digit account prefix does not match inside
     # a number and a host name does not match inside an unrelated word; host names match case-sensitively
     terms = []
+    findings = []
 
     def add(kind, value, boundary=None, flags=re.IGNORECASE):
         v = str(value or "").strip()
-        if len(v) < (2 if boundary else 4):  # bounded terms may be short ("dev", "IBM"); substring terms must not be
+        if len(v) < (2 if boundary else MIN_SUBSTRING_CHARS):  # bounded terms may be short ("dev", "IBM")
             return
         pat = re.escape(v)
         if boundary == "alnum":
@@ -734,7 +883,9 @@ def publish_check(target, accounts_path=None, extra_terms=()):
             pat = r"\b" + pat + r"\b"
         terms.append((kind, re.compile(pat, flags)))
 
-    if accounts_path and os.path.isfile(accounts_path):
+    if accounts_path and private_account_path(accounts_path):
+        findings.append((accounts_path, "private account input", "use a separate accounts.json"))
+    elif accounts_path and os.path.isfile(accounts_path):
         try:
             with open(accounts_path, encoding="utf-8") as fh:
                 AC = json.load(fh)
@@ -747,15 +898,14 @@ def publish_check(target, accounts_path=None, extra_terms=()):
                     add("account id prefix", v["chatgpt_account_id_prefix"], "alnum")
                 if ":" in key and not key.endswith((":provider", ":usage-based", ":api-keys")):
                     add("account key", key, "alnum")
-        except Exception:
-            pass
+        except (OSError, ValueError, AttributeError, TypeError):
+            findings.append((accounts_path, "unreadable account map", "check accounts.json before publication"))
     for t in extra_terms:
         add("host name or operator term", t, "word", 0)
     # a credential *file* counts only when it appears as a path (a separator before the name); generic documentation
     # that merely names `.claude.json` is not a leak. Secret-bearing keys count anywhere and are reported without values.
     cred_path_re = re.compile(r"[\\/][^\s\"'`<>]{0,200}?(auth\.json|\.credentials\.json|\.claude\.json)\b", re.IGNORECASE)
     secret_key_re = re.compile(r"\b(id_token|access_token|refresh_token|OPENAI_API_KEY|ANTHROPIC_API_KEY|api_key)\b\s*[\"':=]", re.IGNORECASE)
-    findings = []
     texts = []  # (display name, text)
     binary = (".png", ".sqlite", ".gz", ".db", ".jpg", ".jpeg", ".ico", ".woff", ".woff2", ".ttf")
 
@@ -763,30 +913,16 @@ def publish_check(target, accounts_path=None, extra_terms=()):
         """Text of a DOCX (its XML parts) or a PDF (pypdf when installed); None when it cannot be read."""
         low = path.lower()
         if low.endswith(".docx"):
-            import zipfile
-            import xml.etree.ElementTree as ET
             try:
-                with zipfile.ZipFile(path) as z:
-                    parts = [n for n in z.namelist() if n.startswith("word/") and n.endswith(".xml")]
-                    lines = []
-                    for n in parts:
-                        root = ET.fromstring(z.read(n))
-                        # adjacent runs inside one paragraph are joined with nothing between them, so an identifier
-                        # split across <w:t> elements ("person@" + "corp.example") is seen whole
-                        for para in root.iter():
-                            if para.tag.endswith("}p"):
-                                lines.append("".join(t.text or "" for t in para.iter() if t.tag.endswith("}t")))
-                        if not lines:
-                            lines.append("".join(t.text or "" for t in root.iter() if t.tag.endswith("}t")))
-                return "\n".join(lines)
+                return _docx_text(path)
             except Exception:
-                return None
+                return None  # malformed, unsupported and over-budget documents must never pass
         if low.endswith(".pdf"):
             try:
                 import pypdf
                 reader = pypdf.PdfReader(path)
                 text = " ".join((pg.extract_text() or "") for pg in reader.pages)
-                if len(reader.pages) and len(text.strip()) < 20:
+                if len(reader.pages) and len(text.strip()) < MIN_PDF_CHARS:
                     return None  # pages without extractable text (scanned / image-only): cannot be checked
                 return text
             except ImportError:
@@ -796,12 +932,17 @@ def publish_check(target, accounts_path=None, extra_terms=()):
         return None
 
     def add_file(path):
+        if private_account_path(path):
+            findings.append((path, "private account input", "exclude this file from the package; contents not read"))
+            return
         if path.lower().endswith(binary):
             return
         if path.lower().endswith((".pdf", ".docx")):
             t = document_text(path)
             if t is None:
-                findings.append((path, "unscannable document", "install pypdf to scan PDFs, or check the Markdown source instead"))
+                reason = ("DOCX is unreadable, unsafe, over the scan limits or lacks document text"
+                          if path.lower().endswith(".docx") else "install pypdf and check for extractable PDF text")
+                findings.append((path, "unscannable document", reason))
             else:
                 texts.append((path, t))
             return
@@ -811,6 +952,9 @@ def publish_check(target, accounts_path=None, extra_terms=()):
                 with zipfile.ZipFile(path) as z:
                     for info in z.infolist():
                         if info.is_dir() or info.filename.lower().endswith(binary):
+                            continue
+                        if private_account_name(info.filename):
+                            findings.append((path + "!" + info.filename, "private account input", "exclude this file from the package; contents not read"))
                             continue
                         if info.filename.lower().endswith((".pdf", ".docx")):
                             findings.append((path + "!" + info.filename, "unscannable document", "extract the archive and check the document, or its Markdown source"))
@@ -833,13 +977,14 @@ def publish_check(target, accounts_path=None, extra_terms=()):
         add_file(target)
     for f, text in texts:
         for m in IDENTITY_RE.finditer(text):
-            if not m.group(0).lower().endswith(("example.com", "example.net", "example.org")):
+            domain = m.group(0).partition("@")[2].lower().rstrip(".")
+            if not ("." + domain).endswith((".example.com", ".example.net", ".example.org")):
                 findings.append((f, "e-mail address", m.group(0)))
                 break
         for kind, rx in terms:
             m = rx.search(text)
             if m:
-                findings.append((f, kind, text[max(0, m.start() - 30):m.end() + 30].replace("\n", " ")))
+                findings.append((f, kind, text[max(0, m.start() - SNIPPET_CONTEXT):m.end() + SNIPPET_CONTEXT].replace("\n", " ")))
         m = cred_path_re.search(text)
         if m:
             findings.append((f, "credential file path", "path ending in %s (value not shown)" % m.group(1)))
@@ -876,8 +1021,10 @@ def do_publish_check(args):
         seen.add(k)
         shown = os.path.relpath(f, target) if os.path.isdir(target) and not f.startswith(target + "!") else f
         # snippets are lines from the files being checked: strip escape sequences and controls before they reach the terminal
-        print("%-28s %s\n    %s" % (kind, safety.clean_for_terminal(shown, limit=300), safety.clean_for_terminal(snip.strip()[:140], limit=140)))
-    print("publish-check: %d finding(s); this content identifies people, accounts or machines. Use the anonymised copy (ledger.py run --anonymize) before publishing." % len(seen))
+        print("%-28s %s\n    %s" % (kind, safety.clean_for_terminal(shown, limit=DISPLAY_PATH_CHARS),
+                                    safety.clean_for_terminal(snip.strip()[:SNIPPET_CHARS], limit=SNIPPET_CHARS)))
+    print("publish-check: %d finding(s). Resolve scan failures and review identifiers before publishing. "
+          "Use the anonymised copy (ledger.py run --anonymize)." % len(seen))
     return 1
 
 
@@ -899,13 +1046,8 @@ def do_conversation(args):
 
 def do_reinit(args):
     cfg = load_config()
-    if cfg and os.path.exists(cfg["store"]["path"]):
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        moved = cfg["store"]["path"].rstrip("/\\") + ".before-reinit-" + stamp
-        shutil.move(cfg["store"]["path"], moved)
-        print("previous store kept at %s" % moved)
     args.reinit = True
-    onboard(args)
+    onboard(args, previous_store=cfg["store"]["path"] if cfg else None)
 
 
 def main():
@@ -914,7 +1056,8 @@ def main():
     i = sub.add_parser("init", help="first-run onboarding")
     i.add_argument("--yes", action="store_true", help="accept defaults without prompting (for agents and CI); branding stays neutral unless --brand-preset or --set brand.* is given")
     i.add_argument("--brand-preset", help="apply a named brand preset explicitly (e.g. completetech)")
-    i.add_argument("--set", action="append", help="override a preference, e.g. --set brand.name=Acme --set store.kind=json")
+    i.add_argument("--set", action="append", help="override a preference, e.g. --set brand.name=Acme --set store.kind=json "
+                   "--set accounts.claims_path=FILE.claims.json (sanitized labels only)")
     i.add_argument("--reinit", action="store_true", help=argparse.SUPPRESS)
     i.set_defaults(fn=onboard)
     r = sub.add_parser("run", help="scan, append to the store, rebuild dashboard and study")

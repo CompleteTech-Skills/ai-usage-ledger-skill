@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Compare local Codex observations with explicit account-counter snapshots."""
 
 from bisect import bisect_left
@@ -18,12 +19,15 @@ from uuid import UUID
 import safety
 
 SCHEMA = "ai-usage-ledger-lifetime-v1"
-ACCOUNT_FIELDS = ("provider", "account", "product", "scope", "scope_id")
+IDENTITY_FIELDS = ("provider", "account", "product")
+ACCOUNT_FIELDS = (*IDENTITY_FIELDS, "scope", "scope_id")
 SNAPSHOT_FIELDS = (*ACCOUNT_FIELDS, "metric", "metric_label", "tokens", "precision", "source", "observed_at")
 EVIDENCE_FIELDS = (*ACCOUNT_FIELDS, "host", "since", "until", "level", "basis")
 METRICS = {"output": "output", "total_with_cache": "total"}
 TOKEN_FIELDS = ("input_uncached", "cache_read", "cache_write", "output", "reasoning", "total")
 VERIFIED_BASES = {"exclusive_account_window", "provider_event_match"}
+BASIS_POINTS_PER_PERCENT = 100
+BASIS_POINTS_PER_UNIT = 10_000
 
 
 def _utc(value):
@@ -70,6 +74,10 @@ def _keys(row, required, optional=()):
 
 def _account(row):
     return tuple(row[name] for name in ACCOUNT_FIELDS)
+
+
+def _identity(account):
+    return account[:len(IDENTITY_FIELDS)]
 
 
 def _snapshot(row):
@@ -135,10 +143,12 @@ def read_inputs(paths):
 
 def _path(value):
     path = value.replace("\\", "/")
-    if path[:8].casefold() == "//?/unc/":
-        path = "//" + path[8:]
-    elif path.startswith("//?/"):
-        path = path[4:]
+    unc_prefix = "//?/unc/"
+    device_prefix = "//?/"
+    if path[:len(unc_prefix)].casefold() == unc_prefix:
+        path = "//" + path[len(unc_prefix):]
+    elif path.startswith(device_prefix):
+        path = path[len(device_prefix):]
     if re.match(r"^[A-Za-z]:/", path) or path.startswith("//"):
         path = path.casefold()
     return normpath(path) if path and not re.fullmatch(r"[a-z]:/", path) else path
@@ -169,14 +179,14 @@ def _assignment(observations, stamp, by_host):
         coverage["last"] = max(stamp, coverage["last"] or stamp)
         coverage["matched_calls"] += 1
     primary = verified or inferred
-    identities = {key[:3] for key in primary}
+    identities = {_identity(key) for key in primary}
     if len(identities) != 1:
         return {}, primary
     identity = identities.pop()
     assignments, conflicts = {}, set()
     for scope in ("account", "workspace"):
-        strong = {key for key in verified if key[:4] == (*identity, scope)}
-        weak = {key for key in inferred if key[:4] == (*identity, scope)}
+        strong = {key for key in verified if key[:-1] == (*identity, scope)}
+        weak = {key for key in inferred if key[:-1] == (*identity, scope)}
         choices = strong or weak
         if len(choices) == 1:
             assignments[next(iter(choices))] = "confirmed" if strong else "inferred"
@@ -244,7 +254,7 @@ def _status(account, metric, snapshot, evidence, since, end):
     provider, _, product, scope, _ = account
     if provider != "openai" or product != "codex" or scope not in ("account", "workspace"):
         return "incompatible_scope"
-    relevant = [row for row in evidence if _account(row)[:3] == account[:3]]
+    relevant = [row for row in evidence if _identity(_account(row)) == _identity(account)]
     exact = [row for row in relevant if _account(row) == account]
     if relevant and not exact:
         return "incompatible_scope"
@@ -342,8 +352,9 @@ def _finish(window, comparable):
         window["difference_range_tokens"] = [bound - confirmed for bound in bounds]
     if provider:
         # Round to a hundredth of a percent without losing integer precision.
-        rounded = (20_000 * confirmed + provider) // (2 * provider)
-        window["coverage_percent"] = f"{rounded // 100}.{rounded % 100:02d}"
+        rounded = (2 * BASIS_POINTS_PER_UNIT * confirmed + provider) // (2 * provider)
+        whole, fraction = divmod(rounded, BASIS_POINTS_PER_PERCENT)
+        window["coverage_percent"] = f"{whole}.{fraction:02d}"
 
 
 def _difference_status(window):

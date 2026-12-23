@@ -5,7 +5,6 @@ credential discovery, real log scan, network request or scheduler is used.
 """
 import copy
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -13,6 +12,8 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+
+from fixture_env import fixture_env
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -107,7 +108,7 @@ class OpenHandsWorkflowTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(ROOT / "scripts/ledger.py"),
                         "export", "--table", "events", "--format", fmt,
                         "--out", str(target), "--anonymize"], capture_output=True, text=True,
-                        env=dict(os.environ, AI_USAGE_LEDGER_HOME=str(home)), check=False)
+                        env=fixture_env(home), check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertNotIn("private-", target.read_text())
                     if fmt != "csv":
@@ -188,7 +189,7 @@ class OpenHandsWorkflowTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, str(ROOT / "scripts/ledger.py"),
                         "export", "--table", "events", "--format", fmt,
                         "--out", str(target), "--anonymize"], capture_output=True, text=True,
-                        env=dict(os.environ, AI_USAGE_LEDGER_HOME=str(home)), check=False)
+                        env=fixture_env(home), check=False)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertNotIn("private-", target.read_text())
                     self.assertNotIn("/private/", target.read_text())
@@ -279,15 +280,16 @@ class OpenHandsWorkflowTests(unittest.TestCase):
             path = str(root / "store.sqlite")
             command = [sys.executable, str(ROOT / "scripts/ledger_store.py"), "--kind", "sqlite",
                        "--path", path, "ingest", str(source)]
-            first = subprocess.run(command, capture_output=True, text=True, check=False)
+            env = fixture_env(root)
+            first = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(first.returncode, 0, first.stderr)
             self.assertIn("(2, 0)", first.stdout)
-            second = subprocess.run(command, capture_output=True, text=True, check=False)
+            second = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
             self.assertEqual(second.returncode, 0, second.stderr)
             self.assertIn("(0, 2)", second.stdout)
             queried = subprocess.run([sys.executable, str(ROOT / "scripts/ledger_query.py"),
                 "totals", "--tool", oh.TOOL, "--store-kind", "sqlite", "--store-path", path,
-                "--format", "json"], capture_output=True, text=True, check=False)
+                "--format", "json"], env=env, capture_output=True, text=True, check=False)
             self.assertEqual(queried.returncode, 0, queried.stderr)
             self.assertEqual(json.loads(queried.stdout)[0]["total"], 180)
 

@@ -23,5 +23,16 @@ jobs:
         run: npm install -g @mermaid-js/mermaid-cli pyright
       - name: Run quality validation
         run: python scripts/validate_quality.py
+      - name: Render the synthetic executive summary
+        run: |
+          out="$RUNNER_TEMP/preview"
+          python scripts/render_pdf.py --markdown assets/examples/example-executive-summary.md \
+            --logo assets/logo.png --title 'Agent usage: executive summary' --date 2026-09-09 \
+            --doc-type 'REPORTING · SUMMARY' \
+            --footer 'CompleteTech LLC · Innovation at Every Integration · complete.tech · API-equivalent figures at list price, not an invoice' \
+            --out "$out/example.pdf" --docx "$out/example.docx" --png "$out/example-document.png"
+          test -s "$out/example.pdf"
+          test -s "$out/example.docx"
+          test -s "$out/example-document.png"
       - name: Plandex synthetic collector, store, pricing and report tests
         run: python -m unittest discover -s tests -p 'test_plandex*.py' -v

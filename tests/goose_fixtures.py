@@ -6,6 +6,16 @@ from pathlib import Path
 
 STAMP = int(datetime(2026, 10, 12, 12, tzinfo=timezone.utc).timestamp())
 PRIVATE = "SYNTHETIC_PROMPT_MUST_NOT_BE_COLLECTED"
+UPDATE_COUNTERS = """
+    UPDATE sessions SET
+        accumulated_input_tokens = accumulated_input_tokens + :input_count,
+        accumulated_output_tokens = accumulated_output_tokens + :output_count,
+        accumulated_total_tokens = accumulated_total_tokens + :total,
+        accumulated_cache_read_tokens = accumulated_cache_read_tokens + :cache_read,
+        accumulated_cache_write_tokens = accumulated_cache_write_tokens + :cache_write,
+        accumulated_cost = COALESCE(accumulated_cost, 0) + :cost
+    WHERE id = :sid
+"""
 
 
 def database(path, version=17, wal=False):
@@ -51,8 +61,10 @@ def invocation(conn, sid="20261012_1", model="synthetic-model-a", provider="synt
     cur = conn.execute("INSERT INTO usage_ledger(session_id, created_timestamp, model, input_tokens, output_tokens, total_tokens, cache_read_tokens, cache_write_tokens, cost, cost_source, is_compaction) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                        (sid, timestamp, model, input_tokens, output_tokens, total, cache_read, cache_write, cost, cost_source, int(compaction)))
     uid = cur.lastrowid
-    conn.execute("UPDATE sessions SET accumulated_input_tokens=accumulated_input_tokens+?, accumulated_output_tokens=accumulated_output_tokens+?, accumulated_total_tokens=accumulated_total_tokens+?, accumulated_cache_read_tokens=accumulated_cache_read_tokens+?, accumulated_cache_write_tokens=accumulated_cache_write_tokens+?, accumulated_cost=COALESCE(accumulated_cost,0)+? WHERE id=?",
-                 (input_tokens or 0, output_tokens or 0, total, cache_read or 0, cache_write or 0, cost or 0, sid))
+    conn.execute(UPDATE_COUNTERS, {
+        "input_count": input_tokens or 0, "output_count": output_tokens or 0, "total": total,
+        "cache_read": cache_read or 0, "cache_write": cache_write or 0, "cost": cost or 0, "sid": sid,
+    })
     if message and not compaction and cost_source != "carried_forward":
         usage = dict(zip(("inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens"),
                          (input_tokens, output_tokens, total, cache_read, cache_write)))

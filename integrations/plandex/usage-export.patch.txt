@@ -37,10 +37,10 @@ index 99f41b43..17ad6bf9 100644
 +	stream, err := model.CreateChatCompletionStream(clients, authVars, modelConfig, state.settings, state.orgUserConfig, state.currentOrgId, state.currentUserId, usageCtx, modelReq)
 diff --git a/app/server/model/usage_export_test.go b/app/server/model/usage_export_test.go
 new file mode 100644
-index 00000000..a1cb96db
+index 00000000..c7bb2a8e
 --- /dev/null
 +++ b/app/server/model/usage_export_test.go
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,188 @@
 +package model
 +
 +import (
@@ -85,26 +85,31 @@ index 00000000..a1cb96db
 +	defer func() { httpClient = oldClient }()
 +	settings := &shared.PlanSettings{Configured: true}
 +	for index, p := range []struct {
-+		provider             shared.ModelProvider
-+		host, model, project string
++		provider       shared.ModelProvider
++		model, project string
 +	}{
-+		{shared.ModelProviderOpenAI, "https://api.openai.com/v1", "gpt-4.1", "project-a"},
-+		{shared.ModelProviderOpenRouter, "https://openrouter.ai/api/v1", "gpt-4.1-mini", "project-b"},
-+		{shared.ModelProviderOpenAI, "https://api.openai.com/v1", "gpt-4.1", "project-a"},
-+		{shared.ModelProviderAnthropic, "http://localhost:4000/v1", "claude-fixture", "project-a"},
++		{shared.ModelProviderOpenAI, "gpt-4.1", "project-a"},
++		{shared.ModelProviderOpenRouter, "gpt-4.1-mini", "project-b"},
++		{shared.ModelProviderOpenAI, "gpt-4.1", "project-a"},
++		{shared.ModelProviderAnthropic, "claude-fixture", "project-a"},
 +	} {
 +		body := `data: {"id":"native-response","model":"` + p.model + `","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":100,"total_tokens":1100,"prompt_tokens_details":{"cached_tokens":200,"cache_creation_tokens":50},"completion_tokens_details":{"reasoning_tokens":30},"cost":0.00123}}` + "\n\ndata: [DONE]\n\n"
 +		if p.provider == shared.ModelProviderOpenRouter {
 +			body = strings.ReplaceAll(body, "cache_creation_tokens", "cache_write_tokens")
 +		}
++		provider := shared.BuiltInModelProviderConfigs[p.provider]
++		auth := map[string]string{provider.ApiKeyEnvVar: t.Name()}
 +		httpClient = &http.Client{Transport: ledgerTransport(func(r *http.Request) (*http.Response, error) {
++			if r.Header.Get("Authorization") != "Bearer "+t.Name() {
++				t.Error("synthetic authorization missing from mock request")
++			}
 +			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 +		})}
-+		base := &shared.BaseModelConfig{BaseModelProviderConfig: shared.BaseModelProviderConfig{ModelProviderConfigSchema: shared.ModelProviderConfigSchema{Provider: p.provider, BaseUrl: p.host, SkipAuth: true}, ModelName: shared.ModelName(p.model)}}
++		base := &shared.BaseModelConfig{BaseModelProviderConfig: shared.BaseModelProviderConfig{ModelProviderConfigSchema: provider, ModelName: shared.ModelName(p.model)}}
 +		cfg := &shared.ModelRoleConfig{ModelId: "ledger-fixture", BaseModelConfig: base}
 +		settings.UsesCustomProviderByModelId = map[shared.ModelId][]shared.BaseModelUsesProvider{"ledger-fixture": {{Provider: p.provider, ModelName: shared.ModelName(p.model)}}}
 +		ctx := usageexport.WithScope(usageexport.WithExporter(context.Background(), exporter), usageexport.Scope{Project: p.project, Plan: "plan-" + p.project, Session: "session-a", Step: "step-a"})
-+		stream, err := createChatCompletionStreamExtended(cfg, ClientInfo{}, map[string]string{"OPENAI_API_KEY": "synthetic-key", "OPENROUTER_API_KEY": "synthetic-key", "ANTHROPIC_API_KEY": "synthetic-key"}, settings, nil, ctx, types.ExtendedChatCompletionRequest{Stream: true})
++		stream, err := createChatCompletionStreamExtended(cfg, newClient(provider, auth), auth, settings, nil, ctx, types.ExtendedChatCompletionRequest{Stream: true})
 +		if err != nil {
 +			t.Fatal(err)
 +		}
@@ -148,6 +153,9 @@ index 00000000..a1cb96db
 +	if err != nil {
 +		t.Fatal(err)
 +	}
++	if strings.Contains(string(raw), t.Name()) {
++		t.Fatal("synthetic authorization appeared in the journal")
++	}
 +	var rows []map[string]any
 +	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 +		var row map[string]any
@@ -190,12 +198,14 @@ index 00000000..a1cb96db
 +	httpClient = &http.Client{Transport: ledgerTransport(func(r *http.Request) (*http.Response, error) {
 +		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 +	})}
-+	base := &shared.BaseModelConfig{BaseModelProviderConfig: shared.BaseModelProviderConfig{ModelProviderConfigSchema: shared.ModelProviderConfigSchema{Provider: shared.ModelProviderOpenAI, BaseUrl: "https://api.openai.com/v1", SkipAuth: true}, ModelName: "gpt-4.1"}}
++	provider := shared.BuiltInModelProviderConfigs[shared.ModelProviderOpenAI]
++	auth := map[string]string{provider.ApiKeyEnvVar: t.Name()}
++	base := &shared.BaseModelConfig{BaseModelProviderConfig: shared.BaseModelProviderConfig{ModelProviderConfigSchema: provider, ModelName: "gpt-4.1"}}
 +	cfg := &shared.ModelRoleConfig{ModelId: "review-fixture", BaseModelConfig: base}
 +	settings := &shared.PlanSettings{Configured: true}
 +	settings.UsesCustomProviderByModelId = map[shared.ModelId][]shared.BaseModelUsesProvider{"review-fixture": {{Provider: shared.ModelProviderOpenAI, ModelName: "gpt-4.1"}}}
 +	ctx := usageexport.WithScope(usageexport.WithExporter(context.Background(), exporter), usageexport.Scope{Project: "project-a", Plan: "plan-a"})
-+	result, err := processChatCompletionStream(cfg, ClientInfo{}, map[string]string{"OPENAI_API_KEY": "synthetic-key"}, settings, nil, ctx, types.ExtendedChatCompletionRequest{Stream: true}, nil, time.Now())
++	result, err := processChatCompletionStream(cfg, newClient(provider, auth), auth, settings, nil, ctx, types.ExtendedChatCompletionRequest{Stream: true}, nil, time.Now())
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -744,10 +754,10 @@ index 00000000..c47353eb
 +}
 diff --git a/app/server/usageexport/export_test.go b/app/server/usageexport/export_test.go
 new file mode 100644
-index 00000000..5a0337dd
+index 00000000..252b72bc
 --- /dev/null
 +++ b/app/server/usageexport/export_test.go
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,191 @@
 +package usageexport
 +
 +import (
@@ -758,6 +768,7 @@ index 00000000..5a0337dd
 +	"net/http"
 +	"os"
 +	"path/filepath"
++	shared "plandex-shared"
 +	"runtime"
 +	"strings"
 +	"testing"
@@ -853,14 +864,18 @@ index 00000000..5a0337dd
 +		}
 +	}
 +}
++
++// Use the native server's provider URLs with deterministic in-memory transports.
++const directChatURL = shared.OpenAIV1BaseUrl + "/chat/completions"
++
 +func TestAttemptLifecycle(t *testing.T) {
 +	for _, tc := range []struct{ name, provider, endpoint, body, status, basis string }{
-+		{"direct", "openai", "https://api.openai.com/v1/chat/completions", "data: {\"id\":\"request-1\",\"model\":\"gpt-4.1\",\"usage\":" + validUsage + "}\n\ndata: [DONE]\n\n", "completed", "provider_reported"},
-+		{"gateway", "anthropic", "http://localhost:4000/v1/chat/completions", "data: {\"usage\":" + validUsage + "}\n\ndata: [DONE]\n", "completed", "gateway_reported_unverified"},
++		{"direct", "openai", directChatURL, "data: {\"id\":\"request-1\",\"model\":\"gpt-4.1\",\"usage\":" + validUsage + "}\n\ndata: [DONE]\n\n", "completed", "provider_reported"},
++		{"gateway", "anthropic", shared.LiteLLMBaseUrl + "/chat/completions", "data: {\"usage\":" + validUsage + "}\n\ndata: [DONE]\n", "completed", "gateway_reported_unverified"},
 +		{"custom-openai", "openai", "https://unverified.example/v1/chat/completions", "data: {\"usage\":" + validUsage + "}\n\ndata: [DONE]\n", "completed", "gateway_reported_unverified"},
-+		{"missing", "openai", "https://api.openai.com/v1/chat/completions", "data: {\"choices\":[{\"delta\":{\"content\":\"PRIVATE RESPONSE\"}}]}\n\ndata: [DONE]\n", "completed", "unavailable"},
-+		{"truncated", "openai", "https://api.openai.com/v1/chat/completions", "data: {\"usage\":" + validUsage + "}\n", "interrupted", "provider_reported"},
-+		{"stream-error", "openai", "https://api.openai.com/v1/chat/completions", "data: {\"error\":\"PRIVATE ERROR\"}\n\ndata: [DONE]\n", "error", "unavailable"},
++		{"missing", "openai", directChatURL, "data: {\"choices\":[{\"delta\":{\"content\":\"PRIVATE RESPONSE\"}}]}\n\ndata: [DONE]\n", "completed", "unavailable"},
++		{"truncated", "openai", directChatURL, "data: {\"usage\":" + validUsage + "}\n", "interrupted", "provider_reported"},
++		{"stream-error", "openai", directChatURL, "data: {\"error\":\"PRIVATE ERROR\"}\n\ndata: [DONE]\n", "error", "unavailable"},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
 +			e, dir := testExporter(t)
@@ -896,7 +911,7 @@ index 00000000..5a0337dd
 +	scope := Scope{Project: "project-a", Plan: "plan-a"}
 +	ctx := WithScope(WithExporter(context.Background(), e), scope)
 +	for i := 0; i < 2; i++ {
-+		req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", nil)
++		req, _ := http.NewRequestWithContext(ctx, "POST", directChatURL, nil)
 +		client := &http.Client{Transport: transport(func(*http.Request) (*http.Response, error) { return nil, errors.New("PRIVATE TRANSPORT") })}
 +		if _, err := Do(ctx, client, req, "openai", "gpt-4.1"); err == nil {
 +			t.Fatal("transport error hidden")
@@ -907,7 +922,7 @@ index 00000000..5a0337dd
 +		t.Fatal("retries lost")
 +	}
 +	ctx = WithScope(ctx, Scope{Project: "unauthorized", Plan: "plan-a"})
-+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", nil)
++	req, _ := http.NewRequestWithContext(ctx, "POST", directChatURL, nil)
 +	resp, err := Do(ctx, response("data: [DONE]\n"), req, "openai", "gpt-4.1")
 +	if err != nil {
 +		t.Fatal(err)
@@ -921,7 +936,7 @@ index 00000000..5a0337dd
 +func TestCancelledAndOversized(t *testing.T) {
 +	e, dir := testExporter(t)
 +	ctx, cancel := context.WithCancel(WithScope(WithExporter(context.Background(), e), Scope{Project: "project-a", Plan: "plan-a"}))
-+	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.openai.com/v1/chat/completions", nil)
++	req, _ := http.NewRequestWithContext(ctx, "POST", directChatURL, nil)
 +	resp, err := Do(ctx, response("data: "+strings.Repeat("x", 70000)+"\ndata: {\"usage\":"+validUsage+"}\n"), req, "openai", "gpt-4.1")
 +	if err != nil {
 +		t.Fatal(err)

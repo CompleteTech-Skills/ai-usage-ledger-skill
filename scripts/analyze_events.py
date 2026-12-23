@@ -15,18 +15,53 @@ import sqlite3
 import sys
 import time
 from collections import defaultdict, Counter
-from datetime import datetime, timezone
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 try:
     from zoneinfo import ZoneInfo
 except ImportError:  # pragma: no cover
     ZoneInfo = None
 
-csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
-
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import safety  # noqa: E402
+
+_MAX_CSV_FIELD = 2**31 - 1  # Signed C long on Windows.
+csv.field_size_limit(min(sys.maxsize, _MAX_CSV_FIELD))
+_DAYS_PER_WEEK = 7
+_HOURS_PER_DAY = 24
+_PROGRESS_INTERVAL = 1_000_000
+_TOKENS_PER_RATE_UNIT = 1_000_000
+_TOP_SESSIONS = 40
+_TOP_VERSIONS = 12
+_TOP_DISAGREEMENTS = 8
+_CLOSE_MATCH = 0.02
+_BROAD_MATCH = 0.10
+
+
+def _read_thread_counters(path):
+    """Read the two known Codex source schemas and older counters without source data."""
+    uri = Path(safety.checked_usage_source(path)).as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+        if "thread_source" in columns:
+            query = "SELECT id, tokens_used, thread_source FROM threads"
+        elif "source" in columns:
+            query = "SELECT id, tokens_used, source FROM threads"
+        else:
+            query = "SELECT id, tokens_used, NULL FROM threads"
+        counters = {}
+        for tid, tokens, source in db.execute(query):
+            if "subagent" in str(source):
+                source = "subagent"
+            counters[tid] = (tokens or 0, source)
+        return counters
+
+
+def _week_by_hour():
+    return [[0] * _HOURS_PER_DAY for _ in range(_DAYS_PER_WEEK)]
 
 
 def pct(sorted_vals, q):
@@ -59,8 +94,8 @@ def main():
     ev_path = os.path.join(a.compiled, "all_events.csv")
     ctx = defaultdict(list)       # tool -> per-call prompt size
     outp = defaultdict(list)      # tool -> per-call output
-    hour_mat = defaultdict(lambda: [[0] * 24 for _ in range(7)])   # tool -> weekday x hour calls
-    hour_tok = defaultdict(lambda: [[0] * 24 for _ in range(7)])
+    hour_mat = defaultdict(_week_by_hour)   # tool -> weekday x hour calls
+    hour_tok = defaultdict(_week_by_hour)
     model_month = defaultdict(lambda: defaultdict(lambda: {"calls": 0, "total": 0, "output": 0, "cost": 0.0}))
     kind_month = defaultdict(lambda: defaultdict(lambda: {"calls": 0, "total": 0, "cost": 0.0}))
     effort = defaultdict(lambda: defaultdict(lambda: {"calls": 0, "output": 0, "reasoning": 0, "cost": 0.0}))
@@ -82,14 +117,14 @@ def main():
             prompt = iu + cr + cw
             ctx[tool].append(prompt)
             outp[tool].append(out)
-            month = (r["date"] or "?")[:7]
+            month = (r["date"] or "?")[:len("YYYY-MM")]
             ts = r["ts"]
             if ts:
                 try:
                     d = datetime.fromisoformat(ts).astimezone(tz)
                     hour_mat[tool][d.weekday()][d.hour] += 1
                     hour_tok[tool][d.weekday()][d.hour] += prompt + out
-                except Exception:
+                except (ValueError, OverflowError, OSError):
                     pass
             mm = model_month[month][(tool, r["model"] or "?")]
             mm["calls"] += 1
@@ -144,7 +179,7 @@ def main():
             tt["cost"] += cost
             tt["nocache"] += nocache
             version_tool[tool][r["version"] or "?"] += 1
-            if n % 1000000 == 0:
+            if n % _PROGRESS_INTERVAL == 0:
                 sys.stderr.write("  %d rows %.0fs\n" % (n, time.time() - t0))
 
     sys.stderr.write("events read: %d (%.0fs)\n" % (n, time.time() - t0))
@@ -161,8 +196,8 @@ def main():
         hrs = None
         try:
             if s["first"] and s["last"]:
-                hrs = (datetime.fromisoformat(s["last"]) - datetime.fromisoformat(s["first"])).total_seconds() / 3600.0
-        except Exception:
+                hrs = (datetime.fromisoformat(s["last"]) - datetime.fromisoformat(s["first"])) / timedelta(hours=1)
+        except (ValueError, TypeError, OverflowError):
             pass
         p = per_tool_sessions[tool]
         p["calls"].append(s["calls"])
@@ -195,35 +230,26 @@ def main():
     for spec in a.sqlite:
         host, path = spec.split("=", 1)
         try:
-            c = sqlite3.connect("file:%s?mode=ro" % path.replace("\\", "/"), uri=True)
-            rows = {}
-            cols = [r[1] for r in c.execute("pragma table_info(threads)")]
-            src_col = "thread_source" if "thread_source" in cols else ("source" if "source" in cols else "NULL")
-            model_col = "model" if "model" in cols else "NULL"
-            for tid, tok, src, model in c.execute("select id, tokens_used, %s, %s from threads" % (src_col, model_col)):
-                if src and src not in ("user", "subagent", "cli", "exec"):
-                    src = "subagent" if "subagent" in str(src) else src
-                rows[tid] = (tok or 0, src, model)
-            c.close()
+            rows = _read_thread_counters(path)
         except Exception as ex:
             validation[host] = {"error": str(ex)}
             continue
         mine = {sid: s["total"] for (tool, h, sid), s in sess_tok.items() if tool == "codex" and h == host}
         cmp = []
-        for tid, (tok, src, model) in rows.items():
+        for tid, (tok, src) in rows.items():
             if tok <= 0:
                 continue
             cmp.append((tid, mine.get(tid, 0), tok, src))
-        within2 = sum(1 for _, m, s, _ in cmp if abs(m - s) <= 0.02 * s)
-        within10 = sum(1 for _, m, s, _ in cmp if abs(m - s) <= 0.10 * s)
-        sub_over = sum(1 for _, m, s, src in cmp if src == "subagent" and s > m * 1.1)
+        within2 = sum(1 for _, m, s, _ in cmp if abs(m - s) <= _CLOSE_MATCH * s)
+        within10 = sum(1 for _, m, s, _ in cmp if abs(m - s) <= _BROAD_MATCH * s)
+        sub_over = sum(1 for _, m, s, src in cmp if src == "subagent" and s > m * (1 + _BROAD_MATCH))
         validation[host] = {
             "sqlite_threads_with_tokens": len(cmp), "rollout_threads": len(mine),
             "sqlite_sum": sum(s for _, _, s, _ in cmp), "rollout_sum_same_threads": sum(m for _, m, _, _ in cmp),
             "rollout_sum_all": sum(mine.values()),
             "within_2pct": within2, "within_10pct": within10,
             "subagent_threads_where_sqlite_exceeds_rollout": sub_over,
-            "largest_disagreements": sorted([{"thread": t, "rollout": m, "sqlite": s, "source": src} for t, m, s, src in cmp], key=lambda x: -abs(x["rollout"] - x["sqlite"]))[:8],
+            "largest_disagreements": sorted([{"thread": t, "rollout": m, "sqlite": s, "source": src} for t, m, s, src in cmp], key=lambda x: -abs(x["rollout"] - x["sqlite"]))[:_TOP_DISAGREEMENTS],
         }
 
     # ---- cost sensitivity
@@ -244,7 +270,7 @@ def main():
     for tool, t in tool_tot.items():
         prompt = t["iu"] + t["cr"] + t["cw"]
         blended[tool] = {
-            "cost_per_M_output_tokens": (t["cost"] / t["out"] * 1e6) if t["out"] else None,
+            "cost_per_M_output_tokens": (t["cost"] / t["out"] * _TOKENS_PER_RATE_UNIT) if t["out"] else None,
             "cost_per_call": t["cost"] / t["calls"] if t["calls"] else None,
             "cache_hit_rate": t["cr"] / prompt if prompt else None,
             "prompt_tokens_per_output_token": prompt / t["out"] if t["out"] else None,
@@ -259,7 +285,7 @@ def main():
         "distributions": dist,
         "session_distributions": sess_dist,
         "concentration": conc,
-        "top_sessions": sessions_out[:40],
+        "top_sessions": sessions_out[:_TOP_SESSIONS],
         "hour_weekday_calls": {t: m for t, m in hour_mat.items()},
         "hour_weekday_tokens": {t: m for t, m in hour_tok.items()},
         "model_month": {m: [{"tool": t, "model": mo, **v} for (t, mo), v in sorted(d.items(), key=lambda kv: -kv[1]["total"])] for m, d in sorted(model_month.items())},
@@ -270,7 +296,7 @@ def main():
         "cache_month": {m: {t: {**v, "hit_rate": (v["cr"] / (v["iu"] + v["cr"] + v["cw"])) if (v["iu"] + v["cr"] + v["cw"]) else None} for t, v in d.items()} for m, d in sorted(cache_month.items())},
         "tool_totals": tool_tot,
         "blended_rates": blended,
-        "versions": {t: c.most_common(12) for t, c in version_tool.items()},
+        "versions": {t: c.most_common(_TOP_VERSIONS) for t, c in version_tool.items()},
         "validation": validation,
         "sensitivity": sensitivity,
         "seconds": round(time.time() - t0, 1),

@@ -7,9 +7,9 @@
   "claude_primary_host": "windows",
   "study_url": "",
   "hosts": {
-    "windows": "Windows profile C:\\Users\\<you> (this workstation)",
-    "wsl-ubuntu": "WSL2 Ubuntu distro, /home/<you> (same workstation)",
-    "server": "server.example (Linux, user <user>)"
+    "windows": "Windows workstation profile",
+    "wsl-ubuntu": "WSL2 Ubuntu distro on the same workstation",
+    "server": "Linux server over SSH"
   },
   "excluded_sources": [
     "**<host or tool>**: <why it was examined and not counted>",

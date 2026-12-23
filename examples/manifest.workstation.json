@@ -1,5 +1,5 @@
 {
-  "_comment": "Example: a Windows workstation with a WSL distro, a lab server over SSH and an old-profile backup drive. Replace <you>, <old> and the server address; delete hosts you do not have.",
+  "_comment": "Copy this manifest to an owner-only working directory. Keep only approved hosts and roots. Replace each path/to/... prefix and server.example with values for that host. Use absolute paths as seen by the scanner on each host.",
   "workdir": ".",
   "snapshot_date": null,
   "timezone": "America/New_York",
@@ -7,50 +7,52 @@
   "pricing": "pricing.json",
   "accounts": "accounts.json",
   "report_config": "report_config.completetech.json",
+  "capture_prompts": false,
+  "package_accounts": false,
+  "package_paths": false,
   "study_url": "",
   "hosts": [
     {
       "name": "windows",
       "kind": "local",
-      "claude_roots": ["C:/Users/<you>/.claude"],
-      "codex_roots": ["C:/Users/<you>/.codex"],
-      "copilot_roots": ["C:/Users/<you>/.copilot"],
-      "gemini_roots": ["C:/Users/<you>/.gemini/tmp"],
-      "cline_roots": ["cline=C:/Users/<you>/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev"],
-      "codex_sqlite": "C:/Users/<you>/.codex/state_5.sqlite",
-      "claude_stats_cache": "C:/Users/<you>/.claude/stats-cache.json"
+      "claude_roots": ["C:/path/to/windows-profile/.claude"],
+      "codex_roots": ["C:/path/to/windows-profile/.codex"],
+      "copilot_roots": ["C:/path/to/windows-profile/.copilot"],
+      "gemini_roots": ["C:/path/to/windows-profile/.gemini/tmp"],
+      "cline_roots": ["cline=C:/path/to/windows-profile/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev"],
+      "codex_sqlite": "C:/path/to/windows-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "C:/path/to/windows-profile/.claude/stats-cache.json"
     },
     {
       "name": "wsl-ubuntu",
       "kind": "wsl",
       "distro": "Ubuntu",
       "python": "python3",
-      "claude_roots": ["/home/<you>/.claude"],
-      "codex_roots": ["/home/<you>/.codex"],
-      "copilot_roots": ["/home/<you>/.copilot"],
-      "opencode_dbs": ["/home/<you>/.local/share/opencode/opencode.db"],
-      "codex_sqlite": "/home/<you>/.codex/state_5.sqlite",
-      "claude_stats_cache": "/home/<you>/.claude/stats-cache.json",
+      "claude_roots": ["/path/to/wsl-profile/.claude"],
+      "codex_roots": ["/path/to/wsl-profile/.codex"],
+      "copilot_roots": ["/path/to/wsl-profile/.copilot"],
+      "opencode_dbs": ["/path/to/wsl-profile/.local/share/opencode/opencode.db"],
+      "codex_sqlite": "/path/to/wsl-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "/path/to/wsl-profile/.claude/stats-cache.json",
       "share_fallback": "//wsl$/Ubuntu"
     },
     {
       "name": "server",
       "kind": "ssh",
-      "ssh": "user@server.example",
+      "ssh": "server.example",
       "python": "python3",
-      "remote_tmp": "/tmp/ai-usage-ledger",
-      "claude_roots": ["/home/user/.claude"],
-      "codex_roots": ["/home/user/.codex"],
+      "claude_roots": ["/path/to/server-profile/.claude"],
+      "codex_roots": ["/path/to/server-profile/.codex"],
       "openclaw_roots": ["/srv/openclaw/config"],
-      "codex_sqlite": "/home/user/.codex/state_5.sqlite"
+      "codex_sqlite": "/path/to/server-profile/.codex/state_5.sqlite"
     },
     {
       "name": "old-profile-backup",
       "kind": "share",
-      "claude_roots": ["G:/Users/<old>/.claude"],
-      "codex_roots": ["G:/Users/<old>/.codex"],
-      "codex_sqlite": "G:/Users/<old>/.codex/state_5.sqlite",
-      "claude_stats_cache": "G:/Users/<old>/.claude/stats-cache.json"
+      "claude_roots": ["G:/path/to/backup-profile/.claude"],
+      "codex_roots": ["G:/path/to/backup-profile/.codex"],
+      "codex_sqlite": "G:/path/to/backup-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "G:/path/to/backup-profile/.claude/stats-cache.json"
     }
   ]
 }

@@ -1,6 +1,6 @@
 {
-  "_comment": "Copy to your working directory as manifest.json and edit. Paths are as seen by the host that runs the scan. Every list may be empty. Remove hosts you do not have.",
-  "_privacy": "What each host section collects: every *_roots entry is a directory tree of agent transcripts and session logs that the scanners read in full (timestamps, models, token counts, project paths, session ids; prompt text only when prompts.capture is on); codex_sqlite, claude_stats_cache and opencode_dbs are the tools' own counters and databases; openclaw_roots are gateway session logs. A 'local' host reads this profile; 'share' reads another profile or drive (only one you own or are authorised to audit, see references/discovery.md Boundaries); 'wsl' runs the scanner inside the named distro; 'ssh' copies fixed scanner commands to the named host and pulls the results back, never with sudo. Credential files (auth.json, .claude.json, .credentials.json) are not listed here and are opened only when accounts.from_credentials is on, pseudonymously unless accounts.identifiable is on. The raw files are copied into the archive only when archive.raw_logs is on. Everything stays on this machine; before sharing any output build the anonymised copy (ledger.py run --anonymize) and run ledger.py publish-check on it. Remove any host or root you are not authorised to read and record it as an exclusion instead.",
+  "_comment": "Copy this manifest to an owner-only working directory. Keep only approved hosts and roots. Replace each path/to/... prefix and server.example with values for that host. Use absolute paths as seen by the scanner on each host.",
+  "_privacy": "Scanners read transcripts, session logs, tool counters and databases in the listed roots. They retain call metadata by default. The capture_prompts option adds prompt text. Never list login files as inputs. Use the separate accounts registry for approved account labels. A local host reads roots on this machine. A share reads an approved profile or drive. WSL runs the scanner in the named distro and may fall back to its share. SSH uploads the scanner to the named host and returns scan results and any configured counters. The optional raw archive can also copy source files, including full conversations. Only include data you own or are authorised to audit. Record exclusions and follow the disclosure in SKILL.md. Before sharing, anonymise the outputs and run ledger.py publish-check.",
   "workdir": ".",
   "snapshot_date": null,
   "timezone": "America/New_York",
@@ -17,31 +17,31 @@
       "name": "windows",
       "kind": "local",
       "claude_roots": [
-        "C:/Users/<you>/.claude"
+        "C:/path/to/windows-profile/.claude"
       ],
       "codex_roots": [
-        "C:/Users/<you>/.codex"
+        "C:/path/to/windows-profile/.codex"
       ],
       "copilot_roots": [
-        "C:/Users/<you>/.copilot"
+        "C:/path/to/windows-profile/.copilot"
       ],
-      "codex_sqlite": "C:/Users/<you>/.codex/state_5.sqlite",
-      "claude_stats_cache": "C:/Users/<you>/.claude/stats-cache.json",
+      "codex_sqlite": "C:/path/to/windows-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "C:/path/to/windows-profile/.claude/stats-cache.json",
       "gemini_roots": [
-        "C:/Users/<you>/.gemini/tmp"
+        "C:/path/to/windows-profile/.gemini/tmp"
       ],
       "cline_roots": [
-        "cline=C:/Users/<you>/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev",
-        "roo-code=C:/Users/<you>/AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline"
+        "cline=C:/path/to/windows-profile/AppData/Roaming/Code/User/globalStorage/saoudrizwan.claude-dev",
+        "roo-code=C:/path/to/windows-profile/AppData/Roaming/Code/User/globalStorage/rooveterinaryinc.roo-cline"
       ],
       "aider_roots": [
-        "C:/Users/<you>/projects"
+        "C:/path/to/windows-profile/projects"
       ],
       "continue_roots": [
-        "C:/Users/<you>/.continue"
+        "C:/path/to/windows-profile/.continue"
       ],
       "generic_roots": [
-        "codebuff=C:/Users/<you>/.config/manicode"
+        "codebuff=C:/path/to/windows-profile/.config/manicode"
       ]
     },
     {
@@ -50,38 +50,38 @@
       "distro": "Ubuntu",
       "python": "python3",
       "claude_roots": [
-        "/home/<you>/.claude"
+        "/path/to/wsl-profile/.claude"
       ],
       "codex_roots": [
-        "/home/<you>/.codex"
+        "/path/to/wsl-profile/.codex"
       ],
       "copilot_roots": [
-        "/home/<you>/.copilot"
+        "/path/to/wsl-profile/.copilot"
       ],
       "opencode_dbs": [
-        "/home/<you>/.local/share/opencode/opencode.db"
+        "/path/to/wsl-profile/.local/share/opencode/opencode.db"
       ],
-      "codex_sqlite": "/home/<you>/.codex/state_5.sqlite",
-      "claude_stats_cache": "/home/<you>/.claude/stats-cache.json",
+      "codex_sqlite": "/path/to/wsl-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "/path/to/wsl-profile/.claude/stats-cache.json",
       "share_fallback": "//wsl$/Ubuntu",
       "gemini_roots": [
-        "/home/<you>/.gemini/tmp"
+        "/path/to/wsl-profile/.gemini/tmp"
       ],
       "kimi_roots": [
-        "/home/<you>/.kimi"
+        "/path/to/wsl-profile/.kimi"
       ],
       "pi_roots": [
-        "/home/<you>/.pi/agent/sessions"
+        "/path/to/wsl-profile/.pi/agent/sessions"
       ],
       "vibe_roots": [
-        "/home/<you>/.vibe"
+        "/path/to/wsl-profile/.vibe"
       ],
       "qwen_roots": [
-        "/home/<you>/.qwen/history"
+        "/path/to/wsl-profile/.qwen/history"
       ],
       "generic_roots": [
-        "droid=/home/<you>/.factory/sessions",
-        "amp=/home/<you>/.local/share/amp"
+        "droid=/path/to/wsl-profile/.factory/sessions",
+        "amp=/path/to/wsl-profile/.local/share/amp"
       ]
     },
     {
@@ -89,42 +89,41 @@
       "kind": "local",
       "_comment": "run the pipeline on the Mac itself, or use kind ssh from another machine",
       "claude_roots": [
-        "/Users/<you>/.claude"
+        "/path/to/mac-profile/.claude"
       ],
       "codex_roots": [
-        "/Users/<you>/.codex"
+        "/path/to/mac-profile/.codex"
       ],
-      "codex_sqlite": "/Users/<you>/.codex/state_5.sqlite",
-      "claude_stats_cache": "/Users/<you>/.claude/stats-cache.json"
+      "codex_sqlite": "/path/to/mac-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "/path/to/mac-profile/.claude/stats-cache.json"
     },
     {
       "name": "server",
       "kind": "ssh",
-      "ssh": "user@server.example",
+      "ssh": "server.example",
       "python": "python3",
-      "remote_tmp": "/tmp/ai-usage-ledger",
       "claude_roots": [
-        "/home/user/.claude"
+        "/path/to/server-profile/.claude"
       ],
       "codex_roots": [
-        "/home/user/.codex"
+        "/path/to/server-profile/.codex"
       ],
       "openclaw_roots": [
         "/srv/openclaw/config"
       ],
-      "codex_sqlite": "/home/user/.codex/state_5.sqlite"
+      "codex_sqlite": "/path/to/server-profile/.codex/state_5.sqlite"
     },
     {
       "name": "old-profile-backup",
       "kind": "share",
       "claude_roots": [
-        "G:/Users/<old>/.claude"
+        "G:/path/to/backup-profile/.claude"
       ],
       "codex_roots": [
-        "G:/Users/<old>/.codex"
+        "G:/path/to/backup-profile/.codex"
       ],
-      "codex_sqlite": "G:/Users/<old>/.codex/state_5.sqlite",
-      "claude_stats_cache": "G:/Users/<old>/.claude/stats-cache.json"
+      "codex_sqlite": "G:/path/to/backup-profile/.codex/state_5.sqlite",
+      "claude_stats_cache": "G:/path/to/backup-profile/.claude/stats-cache.json"
     }
   ],
   "_roots": "Root keys per host: claude_roots, codex_roots, copilot_roots, opencode_dbs, openclaw_roots, gemini_roots, qwen_roots, kimi_roots, vibe_roots, continue_roots, pi_roots, aider_roots (directory trees searched for .aider.chat.history.md), cline_roots ('<tool>=<globalStorage dir>' for cline, roo-code, kilo-code), generic_roots ('<tool>=<dir>' best-effort usage sniffing)."

@@ -315,6 +315,27 @@ class MuseTests(unittest.TestCase):
         mu.load_config(self.path)
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_credential_paths_refused_before_open(self):
+        candidate = self.root / "auth.json"
+        candidate.write_bytes(b"{}")
+        candidate.chmod(0o600)
+        with patch.object(os, "open", side_effect=AssertionError("must not open credentials")):
+            with self.assertRaisesRegex(ValueError, "credential"):
+                mu.load_config(candidate)
+
+    def test_hardlinked_credentials_cannot_be_used_as_config(self):
+        candidate = self.root / "auth.json"
+        candidate.write_bytes(self.path.read_bytes())
+        candidate.chmod(0o600)
+        link = self.root / "config-alias.json"
+        try:
+            os.link(candidate, link)
+        except OSError as exc:
+            self.skipTest(str(exc))
+        with patch.object(os, "open", side_effect=AssertionError("must not open credentials")):
+            with self.assertRaisesRegex(ValueError, "hardlinked"):
+                mu.load_config(link)
+
     def test_existing_pricer_and_report_with_complete_and_missing_usage(self):
         self.write(fixture())
         self.write(fixture(response_id="d" * 64, cache_read_tokens=None))
@@ -340,10 +361,31 @@ class MuseTests(unittest.TestCase):
             mu.report(self.config, name, {})
         self.assertEqual(mu.report(self.config, "ledger_usage_summary", {"since": "2026-10-13"})["rows"][0]["calls"], 0)
         self.assertEqual(Path(self.config["store"]["path"]).read_bytes(), before)
-        for args in ({"sql": "DROP TABLE events"}, {"path": "/etc/passwd"}, {"limit": True}, {"limit": 10000},
+        for args in ({"sql": "DROP TABLE events"}, {"path": str(self.path)}, {"limit": True}, {"limit": 10000},
                      {"since": "invalid"}, {"since": "2026-10-13", "until": "2026-10-12"}):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 mu.report(self.config, "ledger_usage_summary", args)
+
+    def test_report_binds_model_values_literally(self):
+        self.write(fixture(model="developer's model"))
+        mu.scan(self.config)
+        for model, expected in (("developer's model", 1), ("' OR 1=1 --", 0)):
+            with self.subTest(model=model):
+                summary = mu.report(self.config, "ledger_usage_summary", {"model": model})
+                self.assertEqual(summary["rows"][0]["calls"], expected)
+
+    def test_report_requires_the_approved_source_provider_pair(self):
+        self.write(fixture())
+        mu.scan(self.config)
+        self.assertEqual(mu.report(self.config, "ledger_status", {})["recorded_attempts"], 1)
+        # The source and provider are each still approved, but never together.
+        self.config["muse_mesh"]["sources"] = [
+            dict(self.source, provider="other-gateway"),
+            dict(self.source, id="other-mu", path=str(self.root / "other-usage")),
+        ]
+        self.assertEqual(mu.report(self.config, "ledger_status", {})["recorded_attempts"], 0)
+        self.assertEqual(mu.report(self.config, "ledger_usage_by_model", {})["rows"], [])
+        self.assertEqual(mu.report(self.config, "ledger_cost_breakdown", {})["charged_records"], 0)
 
     def test_cli_real_store(self):
         self.write(fixture())

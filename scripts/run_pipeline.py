@@ -21,18 +21,37 @@ import argparse
 import hashlib
 import json
 import os
+import posixpath
+import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
 import zipfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCANNER = os.path.join(HERE, "compile_ai_logs.py")
 sys.path.insert(0, HERE)
 import safety  # noqa: E402
+
+WSL_SCAN_ATTEMPTS = 3
+WSL_RETRY_SECONDS = 30
+_DASHBOARD_ENV = ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "LC_CTYPE",
+                  "PYTHONUTF8", "PYTHONIOENCODING", "STUDY_URL", safety.ALLOW_SHARED_ENV)
+
+
+def dashboard_environment(study_url):
+    """Only forward settings used by the renderer, Python and the platform loader."""
+    env = {key: os.environ[key] for key in _DASHBOARD_ENV if key in os.environ}
+    if study_url:
+        try:
+            env["STUDY_URL"] = safety.validate_study_url(study_url)
+        except safety.UnsafeValue as ex:
+            log("warning: study_url in the manifest dropped, not rendered: %s" % ex)
+            env.pop("STUDY_URL", None)
+    return env
 
 
 def log(msg):
@@ -50,12 +69,19 @@ def _captured_tail(r, limit=600):
     return ""
 
 
-def run(cmd, check=True, **kw):
+def run(cmd, check=True, *, capture_output=False, text=False, env=None):
     """Argument lists only; a shell is never involved on the local side."""
-    if isinstance(cmd, str):
+    if not isinstance(cmd, list) or not cmd or not all(isinstance(arg, str) and "\0" not in arg for arg in cmd):
         raise SystemExit("internal error: commands must be argument lists")
-    log("$ " + " ".join(shlex.quote(c) for c in cmd))
-    r = subprocess.run(cmd, **kw)
+    program = safety.check_path(cmd[0], "program")
+    # Keep the operator's --python interpreter choice. Only bundled scripts
+    # can be launched through an interpreter other than our own.
+    if program not in ("ssh", "scp", "wsl.exe", sys.executable):
+        scripts = ("compile_ai_logs.py", "analyze_events.py", "build_report.py", "build_dashboard.py")
+        if len(cmd) < 2 or cmd[1] not in {os.path.join(HERE, script) for script in scripts}:
+            raise safety.UnsafeValue("unexpected pipeline command")
+    log("$ " + shlex.join(cmd))
+    r = subprocess.run([program, *cmd[1:]], capture_output=capture_output, text=text, env=env)
     if check and r.returncode != 0:
         tail = _captured_tail(r)
         raise SystemExit("command failed (%d): %s%s" % (r.returncode, safety.clean_for_terminal(" ".join(shlex.quote(c) for c in cmd), limit=1000), ("\n" + tail) if tail else ""))
@@ -94,10 +120,68 @@ def scan_args(host, capture_prompts=False):
     return args
 
 
+@contextmanager
+def remote_stage(target, parent, python):
+    """Create a private per-run SSH workspace. Never clean up a manifest-supplied path."""
+    ssh = ["ssh", "-o", "BatchMode=yes", "--", target]
+    create = (
+        "import os, sys, tempfile\n"
+        "parent = sys.argv[1] or None\n"
+        "if parent:\n"
+        "    os.makedirs(parent, mode=0o700, exist_ok=True)\n"
+        "print(tempfile.mkdtemp(prefix='ai-usage-ledger-', dir=parent))"
+    )
+    cmd = shlex.join([python, "-I", "-c", create, parent or ""])
+    response = run(ssh + [cmd], capture_output=True, text=True)
+    stage = response.stdout.rstrip("\n")
+    directory, name = posixpath.split(stage)
+    if (not safety.REMOTE_PATH_RE.fullmatch(stage) or posixpath.normpath(stage) != stage
+            or not re.fullmatch(r"ai-usage-ledger-[a-z0-9_]+", name)
+            or (parent and directory != parent)):
+        raise safety.UnsafeValue("remote interpreter did not return a valid private staging directory")
+    try:
+        yield stage
+    finally:
+        cleanup = shlex.join([python, "-I", "-c", "import shutil, sys; shutil.rmtree(sys.argv[1])", stage])
+        if run(ssh + [cleanup], check=False).returncode:
+            log("warning: could not remove the private staging directory %s on %s" % (stage, target))
+
+
+def counter_sources(host):
+    """Validate optional counters before launching a scanner or contacting an SSH host."""
+    kind = host.get("kind", "local")
+    for key, filename in (("codex_sqlite", "state_5.sqlite"), ("claude_stats_cache", "stats-cache.json")):
+        src = host.get(key)
+        if not src:
+            continue
+        if kind == "wsl" and not os.path.exists(src):
+            src = host.get("share_fallback", "").rstrip("/\\") + src
+        yield key, safety.checked_usage_source(src, remote=kind == "ssh"), filename
+
+
+def host_directory(scans_dir, name):
+    out_dir = os.path.join(scans_dir, safety.check_host_name(name))
+    if os.path.islink(out_dir) or not safety.contained(scans_dir, os.path.join(out_dir, "inventory")):
+        raise safety.UnsafeValue("Host output must be a directory within the scan root")
+    return out_dir
+
+
+def counter_failure(out_dir, filename, key, name, message):
+    if os.path.lexists(os.path.join(out_dir, filename)):
+        raise safety.UnsafeValue("Cannot refresh %s on %s. Refusing to reuse an old or partial counter." % (key, name))
+    log("could not stage %s for %s: %s" % (key, name, message))
+
+
 def scan_host(host, scans_dir, python="python", capture_prompts=False):
     kind = host.get("kind", "local")
     name = host["name"]
-    out_dir = os.path.join(scans_dir, name)
+    counters = list(counter_sources(host))
+    staged = {}
+    out_dir = host_directory(scans_dir, name)
+    for _, _, filename in counters:
+        target_path = os.path.join(out_dir, filename)
+        if os.path.islink(target_path) or safety.has_file_alias(target_path):
+            raise safety.UnsafeValue("Refusing to write a counter through a link")
     safety.private_dir(out_dir)  # scan artifacts carry prompts, project paths and session ids
     if kind == "local" or kind == "share":
         run([safety.validate_local_python(host, python), SCANNER] + scan_args(host, capture_prompts) + ["--out-dir", out_dir])
@@ -117,14 +201,16 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
             if fn.startswith(("inventory.", "events.", "sessions.", "prompts.")) and (fn.endswith(".json") or fn.endswith(".jsonl")):
                 os.remove(os.path.join(out_dir, fn))
         done = False
-        for attempt in range(1, int(host.get("wsl_attempts", 3)) + 1):
+        attempts = int(host.get("wsl_attempts", WSL_SCAN_ATTEMPTS))
+        for attempt in range(1, attempts + 1):
             r = run(["wsl.exe", "-d", distro, "--", "bash", "-lc", cmd], check=False)
             done = r.returncode == 0 and os.path.isfile(inv_path)
             if done:
                 break
-            log("WSL scan attempt %d for %s failed (rc=%s)%s" % (attempt, name, r.returncode, "; retrying in 30 s" if attempt < int(host.get("wsl_attempts", 3)) else ""))
-            if attempt < int(host.get("wsl_attempts", 3)):
-                time.sleep(30)
+            retry = "; retrying in %d s" % WSL_RETRY_SECONDS if attempt < attempts else ""
+            log("WSL scan attempt %d for %s failed (rc=%s)%s" % (attempt, name, r.returncode, retry))
+            if attempt < attempts:
+                time.sleep(WSL_RETRY_SECONDS)
         if not done:
             share = host.get("share_fallback")
             if not share:
@@ -141,7 +227,7 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
                 for p in alt["opencode_dbs"]:
                     dst = os.path.join(out_dir, os.path.basename(p))
                     try:
-                        safety.private_copy(p, dst)
+                        safety.private_copy(safety.checked_usage_source(p), dst)
                         copies.append(dst)
                     except OSError as ex:
                         log("could not copy %s: %s" % (p, ex))
@@ -150,10 +236,8 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
     elif kind == "ssh":
         # every remote-shell word is validated against a strict grammar and quoted; the target is checked so it
         # cannot smuggle ssh/scp options
-        target, remote_tmp, remote_python = safety.validate_ssh_host(host)
-        try:
-            # owner-only staging (0700) before anything is written; the scanner tightens its own out dir and files
-            run(["ssh", "-o", "BatchMode=yes", "--", target, "install -d -m 700 -- " + shlex.quote(remote_tmp)])
+        target, parent, remote_python = safety.validate_ssh_host(host)
+        with remote_stage(target, parent, remote_python) as remote_tmp:
             run(["scp", "-q", "--", SCANNER, "%s:%s" % (target, shlex.quote(remote_tmp + "/compile_ai_logs.py"))])
             run(["scp", "-q", "--", os.path.join(HERE, "safety.py"), "%s:%s" % (target, shlex.quote(remote_tmp + "/safety.py"))])
             if host.get("mini_swe_roots"):
@@ -161,34 +245,34 @@ def scan_host(host, scans_dir, python="python", capture_prompts=False):
             run(["scp", "-q", "--", os.path.join(HERE, "goose_usage.py"), "%s:%s" % (target, shlex.quote(remote_tmp + "/goose_usage.py"))])
             cmd = " ".join([shlex.quote(remote_python), shlex.quote(remote_tmp + "/compile_ai_logs.py")] + [shlex.quote(x) for x in scan_args(host, capture_prompts)] + ["--out-dir", shlex.quote(remote_tmp + "/out")])
             run(["ssh", "-o", "BatchMode=yes", "--", target, cmd])
+            # Resolve aliases on the source machine. Direct scp of a counter could follow a link to login data.
+            for key, src, filename in counters:
+                copy = (
+                    "import sys\n"
+                    "sys.path.insert(0, sys.argv[1])\n"
+                    "import safety\n"
+                    "safety.private_copy(safety.checked_usage_source(sys.argv[2]), sys.argv[3])"
+                )
+                cmd = shlex.join([remote_python, "-I", "-c", copy, remote_tmp, src, remote_tmp + "/out/" + filename])
+                result = run(["ssh", "-o", "BatchMode=yes", "--", target, cmd], check=False, capture_output=True)
+                if result.returncode:
+                    counter_failure(out_dir, filename, key, name, _captured_tail(result))
+                else:
+                    staged[key] = os.path.join(out_dir, filename)
             run(["scp", "-q", "--", "%s:%s" % (target, shlex.quote(remote_tmp + "/out") + "/*"), out_dir])
-        finally:
-            # the staging dir holds the scanner, prompts and scanned data: remove it after retrieval, on success and failure alike
-            run(["ssh", "-o", "BatchMode=yes", "--", target, "rm -rf -- " + shlex.quote(remote_tmp)], check=False)
+            for dst in staged.values():
+                safety.private_file(dst)
+            return staged
     else:
         raise SystemExit("unknown host kind %r" % kind)
     # optional: stage Codex sqlite and Claude stats-cache for validation
-    staged = {}
-    for key, dst_name in (("codex_sqlite", "state_5.sqlite"), ("claude_stats_cache", "stats-cache.json")):
-        src = host.get(key)
-        if not src:
-            continue
+    for key, src, dst_name in counters:
         dst = os.path.join(out_dir, dst_name)
         try:
-            if kind == "ssh":
-                target, _, _ = safety.validate_ssh_host(host)
-                if not safety.REMOTE_PATH_RE.match(str(src)):
-                    raise safety.UnsafeValue("%s on %s is not a plain absolute path: %r" % (key, name, src))
-                run(["scp", "-q", "--", "%s:%s" % (target, shlex.quote(str(src))), dst])
-            elif kind == "wsl" and not os.path.exists(src):
-                share = host.get("share_fallback", "")
-                shutil.copy(share.rstrip("/\\") + src, dst)
-            else:
-                safety.private_copy(src, dst)
-            safety.private_file(dst)
+            safety.private_copy(src, dst)
             staged[key] = dst
         except Exception as ex:
-            log("could not stage %s for %s: %s" % (key, name, ex))
+            counter_failure(out_dir, dst_name, key, name, ex)
     return staged
 
 
@@ -225,12 +309,17 @@ def main():
     def rel(p):  # manifest-relative paths become absolute so every step can run from any cwd
         return os.path.abspath(os.path.join(mdir, p)) if p and not os.path.isabs(p) else p
     pricing = rel(M.get("pricing")) or os.path.join(HERE, "..", "templates", "pricing.json")
-    accounts = rel(M.get("accounts"))
+    accounts = safety.check_account_map(rel(M.get("accounts")))
+    include_accounts = bool(accounts and os.path.isfile(accounts) and M.get("package_accounts") is True)
+    package_map = os.path.join(pkg, "accounts.json")
+    if "build" in steps and os.path.lexists(package_map) and (not include_accounts or os.path.islink(package_map) or safety.has_file_alias(package_map)):
+        raise safety.UnsafeValue("The output package already contains an account map. Choose a new package prefix before building.")
     config = rel(M.get("report_config"))
     for p in (pricing, accounts, config):
         safety.warn_if_writable(p, log)
     safety.check_path(work, "workdir")
     for h in M["hosts"]:  # root paths in the manifest are also manifest-relative when not absolute
+        host_directory(scans, h["name"])
         for key in ("claude_roots", "codex_roots", "copilot_roots", "opencode_dbs", "openclaw_roots", "gemini_roots", "qwen_roots", "aider_roots", "kimi_roots", "vibe_roots", "continue_roots", "pi_roots", "mini_swe_roots"):
             if h.get("kind", "local") in ("local", "share") and h.get(key):
                 h[key] = [rel(x) for x in h[key]]
@@ -265,22 +354,15 @@ def main():
         cmd = [a.python, os.path.join(HERE, "analyze_events.py"), "--compiled", compiled, "--tz", tz, "--pricing", pricing]
         for h in M["hosts"]:
             p = os.path.join(scans, h["name"], "state_5.sqlite")
-            if os.path.isfile(p):
+            if h.get("codex_sqlite") and os.path.isfile(p):
                 cmd += ["--sqlite", "%s=%s" % (h["name"], p)]
         run(cmd)
 
     if "build" in steps:
-        env = dict(os.environ)
-        if M.get("study_url"):
-            try:  # only an absolute https URL reaches the dashboard; anything else is dropped here and again in build_dashboard
-                env["STUDY_URL"] = safety.validate_study_url(M["study_url"])
-            except safety.UnsafeValue as ex:
-                log("warning: study_url in the manifest dropped, not rendered: %s" % ex)
-                env.pop("STUDY_URL", None)
         dash_cmd = [a.python, os.path.join(HERE, "build_dashboard.py"), os.path.join(compiled, "summary.json"), os.path.join(compiled, "agent-ledger.html")]
         if config:
             dash_cmd.append(config)
-        run(dash_cmd, env=env)
+        run(dash_cmd, env=dashboard_environment(M.get("study_url")))
         cmd = [a.python, os.path.join(HERE, "build_report.py"), "--compiled", compiled, "--scans", scans, "--pricing", pricing, "--out", pkg, "--date", date, "--tz", tz]
         if config:
             cmd += ["--config", config]
@@ -288,14 +370,14 @@ def main():
             cmd.append("--package-paths")
         for h in M["hosts"]:
             p = os.path.join(scans, h["name"], "stats-cache.json")
-            if os.path.isfile(p):
+            if h.get("claude_stats_cache") and os.path.isfile(p):
                 cmd += ["--stats-cache", "%s=%s" % (h["name"], p)]
         run(cmd)
-        if accounts and os.path.isfile(accounts) and M.get("package_accounts"):  # off by default: it names people and organisations
-            safety.private_copy(accounts, os.path.join(pkg, "accounts.json"))
+        if include_accounts:  # off by default: it names people and organisations
+            safety.private_copy(safety.check_account_map(accounts), package_map)
             with safety.private_open(os.path.join(pkg, "SENSITIVITY.md"), "a") as fh:  # build_report wrote the general notice; add the accounts paragraph
                 fh.write("\n## accounts.json is included\n\nThis package includes `accounts.json` (`package_accounts: true`), which names accounts (identifiers, plans and possibly "
-                         "e-mail addresses or organisation names) and the credential files they were read from. Treat the package as internal.\n")
+                         "e-mail addresses or organisation names) and attribution evidence. Treat the package as internal.\n")
             import build_report
             build_report.write_sums(pkg)  # the checksum file binds the optional files too
         zpath = pkg + ".zip"

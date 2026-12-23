@@ -23,10 +23,13 @@ import html as _html  # noqa: E402
 from collections import defaultdict, OrderedDict
 from datetime import datetime, timezone
 
-csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
-
 TOOL_NAME = {"codex": "Codex", "claude-code": "Claude Code", "copilot-cli": "GitHub Copilot CLI", "opencode": "opencode", "openclaw": "OpenClaw"}
 TOOL_VAR = {"codex": "--codex", "claude-code": "--claude", "copilot-cli": "--copilot", "opencode": "--opencode", "openclaw": "--openclaw"}
+TOP_SESSION_ROWS = 20
+RANKED_ROW_LIMIT = 25
+COMPACT_UNITS = ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K"))
+MATERIAL_ASSUMED_COST_SHARE = 0.05
+CHECKSUM_CHUNK_BYTES = 1 << 20
 
 
 def fmt(n):
@@ -39,7 +42,7 @@ def money(n):
 
 def compact(n):
     n = float(n or 0)
-    for div, suf in ((1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "K")):
+    for div, suf in COMPACT_UNITS:
         if abs(n) >= div:
             return "%.2f%s" % (n / div, suf)
     return "%d" % n
@@ -52,7 +55,7 @@ def pctf(x):
 def sha256(path):
     h = hashlib.sha256()
     with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
+        for chunk in iter(lambda: fh.read(CHECKSUM_CHUNK_BYTES), b""):
             h.update(chunk)
     return h.hexdigest()
 
@@ -60,6 +63,22 @@ def sha256(path):
 def load_json(p):
     with open(p, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def account_source_note(accounts):
+    """Describe the account map used by this run, including legacy provenance."""
+    source = (accounts or {}).get("source")
+    if source == "host placeholders":
+        return "Accounts are per-host placeholders. Fill in accounts.json to identify plans and billing."
+    if source == "operator claims, minimised":
+        return "The operator supplied pseudonymous account labels and billing details. The ledger omitted email addresses and organisation names."
+    if source == "operator claims, identifiable":
+        return "The operator supplied account claims that may include email addresses and organisation names."
+    if source == "credential files, minimised":
+        return "A legacy account map retained only pseudonymous IDs and plan types from credential files."
+    if source in ("credential files", "credential files, identifiable"):
+        return "A legacy account map used credential files and may include identifying details."
+    return "Treat account labels and billing rules in accounts.json as operator-supplied."
 
 
 def tail(p):
@@ -356,8 +375,8 @@ machine it was built on, know what it contains:
   coverage and validation tables of `USAGE_REPORT.md` / `report.html`.
 - **Project directory names**: the by-project and top-session tables (report and `ledger.json`) carry the last
   component of each working directory, and the top-session tables carry session ids.
-- **Account labels and plan names** from `accounts.json` in the account tables and in `ledger.json` (`accounts`): these
-  can be e-mail addresses or organisation names when the accounts file was drafted with identifiable credentials.
+- **Account labels and plan names** from `accounts.json` in the account tables and in `ledger.json` (`accounts`)
+  can include email addresses or organisation names when the map contains identifiable information.
 - **File-system paths**: %(paths)s
 
 `accounts.json` itself is copied into the package only when the manifest sets `package_accounts: true`.
@@ -385,6 +404,7 @@ def write_sums(out_dir):
 
 
 def main():
+    csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
     ap = argparse.ArgumentParser()
     ap.add_argument("--compiled", default="compiled")
     ap.add_argument("--scans", default="scans")
@@ -413,7 +433,7 @@ def main():
     for spec in a.stats_cache:
         host, path = spec.split("=", 1)
         try:
-            stats_caches[host] = load_json(path)
+            stats_caches[host] = load_json(safety.checked_usage_source(path))
         except Exception as ex:
             stats_caches[host] = {"error": str(ex)}
 
@@ -593,11 +613,7 @@ def main():
              for m, r in P["models"].items() if m in used]
     D.table(["Model", "Input /M", "Cache read /M", "Cache write 5m /M", "Cache write 1h /M", "Output /M", "Basis"], prows, ["l", "r", "r", "r", "r", "r", "l"])
     D.h(3, "2.4 Accounts and subscription attribution")
-    _src = (S.get("accounts") or {}).get("source") or "credential files"
-    _how = {"host placeholders": "Accounts are placeholders named after each host: credential files were not read, so plans and billing are unknown until `accounts.json` is filled in.",
-            "credential files, minimised": "Accounts were identified from the credential files on each host with identity minimised: pseudonymous account ids and plan types only, no e-mail addresses or organisation names.",
-            "unspecified": "The accounts file does not record how it was drafted; treat its labels as operator-supplied."}.get(_src, "Accounts were identified from the credential files on each host.")
-    D.p(_how + " Codex rollouts record the billing plan on every call (`rate_limits.plan_type`) but not the account, so calls are attributed to accounts by ordered rules in `accounts.json`; each rule carries its evidence and a confidence level. A subscription month is counted only when the account recorded at least one call in that month.")
+    D.p(account_source_note(ACC) + " Codex rollouts can record the billing plan (`rate_limits.plan_type`). The ledger attributes calls to accounts using ordered rules in `accounts.json`. Each rule carries its evidence and a confidence level. A subscription month is counted only when the account recorded at least one call in that month.")
     _un = next((r for r in ACC.get("by_account", []) if r.get("account") == "unattributed"), None)
     if _un:
         D.p("**Unattributed calls.** %s calls (%s tokens, %s API-equivalent) matched no rule in `accounts.json`. They are reported under the account `unattributed` with billing `unknown` rather than folded into any real account; add a rule to `accounts.json` to attribute them." % (fmt(_un["calls"]), compact(_un["total"]), money(_un["api_cost_usd"])))
@@ -677,8 +693,8 @@ def main():
         add("F06", "Low (class B)", "Claude Code is under-counted by transcript retention.",
             lambda: "Surviving transcripts on %s hold %s tokens (%s API-equivalent); Claude Code's own counter reports %s tokens (%s at the same rates) for the same profile since its first session." % (
                 claude_primary, compact(claude_primary_row.get("total", 0)), money(claude_primary_row.get("api_cost_usd", 0)), compact(sc_primary_tokens), money(sc_primary_cost)),
-            "Raise `cleanupPeriodDays` in `~/.claude/settings.json` or archive `~/.claude/projects` monthly if a complete Claude record is wanted going forward.")
-    add("F07", "Medium", "Cost sensitivity to unpublished prices is %s." % ("small" if sens.get("share_on_assumed_prices", 0) < 0.05 else "material"),
+            "Review Claude Code's transcript retention settings if future reports need a longer history. Archiving raw transcripts requires separate consent.")
+    add("F07", "Medium", "Cost sensitivity to unpublished prices is %s." % ("small" if sens.get("share_on_assumed_prices", 0) < MATERIAL_ASSUMED_COST_SHARE else "material"),
         lambda: "%s of the API-equivalent total (%s) rests on models priced by assumption. Halving or doubling every assumed rate moves the total to between %s and %s." % (
             pctf(sens["share_on_assumed_prices"]), money(sens["cost_on_assumed_prices"]), money(sens["band_if_assumed_prices_halved_or_doubled"][0]), money(sens["band_if_assumed_prices_halved_or_doubled"][1])),
         "The headline cost is robust to the pricing assumptions; it is not robust to the cache-read rate, which is where most of the discount comes from.")
@@ -752,7 +768,7 @@ def main():
     D.h(3, "4.6 Heaviest sessions")
     ts_ = A.get("top_sessions", [])
     D.table(["Tool", "Host", "Thread", "Working directory (tail)", "Model", "Calls", "Hours", "Tokens", "Output", "API-eq."],
-            [[TOOL_NAME.get(s["tool"], s["tool"]), s["host"], "`%s`" % s["session"][:13], pshow(s["cwd"] or "")[-48:], s["model"], fmt(s["calls"]), "%.0f" % (s["hours"] or 0), compact(s["total"]), compact(s["output"]), money(s["cost"])] for s in ts_[:20]], ["l"] * 5 + ["r"] * 5)
+            [[TOOL_NAME.get(s["tool"], s["tool"]), s["host"], "`%s`" % s["session"][:13], pshow(s["cwd"] or "")[-48:], s["model"], fmt(s["calls"]), "%.0f" % (s["hours"] or 0), compact(s["total"]), compact(s["output"]), money(s["cost"])] for s in ts_[:TOP_SESSION_ROWS]], ["l"] * 5 + ["r"] * 5)
     D.figure(svg_bars([("%s · %s" % (TOOL_NAME.get(s["tool"], s["tool"]), tail(s["cwd"]) or s["session"][:8]), s["total"]) for s in ts_[:12]], "Top sessions by tokens", compact), "Figure 5. Twelve largest sessions by tokens.", "*Figure 5 (largest sessions) is rendered in the HTML version.*")
     D.h(3, "4.7 Working directories")
     D.table(["Tool", "Directory", "Sessions", "Calls", "Tokens", "API-eq."], [[TOOL_NAME.get(r["tool"], r["tool"]), "`%s`" % pshow(r["cwd"]), fmt(r["sessions"]), fmt(r["calls"]), compact(r["total"]), money(r["api_cost_usd"])] for r in S["by_project"][:20]], ["l", "l", "r", "r", "r", "r"])
@@ -799,7 +815,7 @@ def main():
         ["Cache hit rate", "`cache_read ÷ (input_uncached + cache_read + cache_write)`."],
         ["API-equivalent cost", "Tokens × list price per token class, from `pricing.json`."],
         ["Cache saving", "`cost_if_uncached − api_cost`, where `cost_if_uncached` prices every prompt token at the input rate."],
-        ["Account", "A login identified from a credential file (or a per-host placeholder when credential files were not read); assigned to calls by the rules in accounts.json."],
+        ["Account", "An account label or per-host placeholder assigned to calls by the rules in accounts.json."],
         ["Usage-based", "A call billed per token to a prepaid or metered org rather than covered by a subscription."],
     ], ["l", "l"])
     D.h(2, "Appendix B. Package contents")

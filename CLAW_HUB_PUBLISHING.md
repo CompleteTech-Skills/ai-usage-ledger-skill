@@ -12,9 +12,10 @@ The ClawHub bundle is intended to include text-based skill material only:
 - `.github/workflows/quality.yml`
 - `scripts/*.py` and `tests/*.py`
 - `references/` catalogs and format notes
-- `templates/` JSON manifests, pricing sheet, account and report-config examples
+- `templates/` JSON manifests, pricing sheet, synthetic claims, account rules and report-config examples
 - `examples/` text inputs and README placeholders
 - `assets/diagrams/*.mmd`
+- `assets/template-index.json` for document template selection
 
 The rendered demonstration artefacts under `assets/examples/` (branded with the CompleteTech preset) stay on GitHub and are excluded from the registry bundle, so the published skill carries no publisher identity in its outputs.
 
@@ -38,15 +39,17 @@ Runtime requirements are declared in `SKILL.md` under `metadata.openclaw`.
 
 ## Data Boundary
 
-The skill reads agent transcripts and credential files on the user's own machines to identify accounts. It decodes identity claims only and never copies, prints, or transmits tokens. Publishing the skill bundle never includes any scanned data; `scans/`, `compiled/` and `reports/` are excluded.
+The ledger reads usage records on approved profiles and hosts. It drafts account placeholders by default. The operator can supply a private, sanitised claims file or edit the private account registry. Consumer login files and tokens are excluded from account discovery. Email addresses and organisation names require separate consent.
+
+Keep private claims, account registries, logs, archives and generated documents outside the checkout. Only synthetic examples belong in the bundle. The ignore rules exclude `scans/`, `compiled/` and `reports/`. Inspect the complete candidate for private data before seeking approval to publish.
 
 ## Security Audit Response
 
-ClawHub's audit of 1.5.0 reported shell command injection through the report output directory (`os.system` sort), through unquoted SSH manifest fields, and through the scheduler's free-form extra arguments, plus unescaped branding in generated HTML and external Google Fonts requests. 1.5.1 replaces the shell sort with a Python merge sort, validates and quotes every remote command word, removes free-form scheduler arguments, escapes and validates branding, inlines all resources with a Content-Security-Policy, warns on group- or world-writable configuration, and adds `tests/test_security.py` to the quality gate.
+ClawHub's audit of 1.5.0 reported command injection through output paths, SSH manifest fields and scheduler arguments. It also found unescaped HTML branding and external font requests. Version 1.5.1 switched to Python merge sort, validated and quoted remote arguments, removed free-form scheduler arguments, escaped branding and inlined resources under a Content Security Policy. It added warnings when anyone besides the owner could edit a configuration file and included `tests/test_security.py` in the quality gate.
 
-The audit of 1.5.1 asked for neutral default branding, containment and remote-command hardening in the raw-log archive, and owner-only permissions for the ledger's private files. 1.5.2 makes the default brand neutral with presets applied only on explicit request (and `run` refusing to start unconfigured), validates archive host names, source paths and destinations with realpath containment, replaces the remote heredoc scripts with fixed commands reading NUL-delimited lists, creates the ledger home and its files 0700 / 0600, refuses group- or world-writable configs, keeps `accounts.json` out of study packages unless requested, and excludes the branded example artefacts from the registry bundle.
+Following the 1.5.1 audit, version 1.5.2 made branding neutral by default and required configuration before `run`. It validated archive hosts and source paths, confined resolved destinations to the archive root and replaced remote shell scripts with fixed commands reading NUL-delimited lists. On POSIX it set the ledger directory to `0700` and its private files to `0600`, rejecting configurations that other users could edit. Study packages omit `accounts.json` unless explicitly requested. The registry bundle excludes branded demonstration outputs.
 
-The audit of 1.5.4 flagged credential-file access and retention of e-mails and organisation names. 1.5.5 makes credential reads an explicit onboarding opt-in preceded by a warning that names the files and fields, keeps only the claims needed for attribution and pricing (pseudonymous account ids and plan types unless identifiable output is requested), drops the credential object immediately after extraction, labels packages that carry account metadata with `SENSITIVITY.md`, and adds `ledger.py publish-check` as a pre-publication identity scan.
+The audit of 1.5.4 flagged credential-file access and retention of e-mails and organisation names. Version 1.5.5 restricted that access to an explicit opt-in and introduced `SENSITIVITY.md` and `ledger.py publish-check`. The current implementation retires the credential-file reader. Use the [account attribution guide](references/discovery.md#account-attribution-without-login-files) to prepare minimised labels and review existing account data.
 
 The audit of 1.5.5 classified the optional scheduled task as cross-session persistence (T06). 1.5.6 separates it from onboarding entirely (no configuration key can register it), requires a typed confirmation or an operator-written consent record tied to a hash of the exact configuration (wrapper, schedule, hosts, roots, flags), demands a second acknowledgement for high-impact schedules (raw-log archive, SSH, WSL, other profiles), discloses everything including storage impact and the removal command before asking, warns about entries it will replace, and adds an optional expiry after which the scheduled run removes itself.
 

@@ -16,14 +16,13 @@ tools (their logs are append-only), so the latest copy is a superset. Nothing is
     python3 ledger_archive.py --archive ~/.ai-usage-ledger/archive status
     python3 ledger_archive.py --archive ... list [--host h] [--grep-path codex]
     python3 ledger_archive.py --archive ... grep "pattern" [--host h] [--since 2026-08-01] [--limit 50]
-    python3 ledger_archive.py --archive ... restore --host h --to /tmp/restored [--match sessions/2026/08]
+    python3 ledger_archive.py --archive ... restore --host h --to ./restored [--match sessions/2026/08]
 
 Boundaries: host names are plain identifiers, every source path is validated (absolute, no control characters,
 no '..'), every destination is checked to stay inside the archive root after symlink resolution, and remote
 hosts are reached with fixed commands that read NUL-delimited file lists on stdin (no remote shell script is
-ever composed from paths). The archive directory and index are owner-only. Credential-looking files (auth.json,
-.credentials.json, credentials.json, *token*.json, *.pem, *.key, .env, anything under .ssh/.aws/.gnupg and the
-rest of safety.is_credential_file) are excluded by one predicate on every path: local, WSL share, SSH, and again
+ever composed from paths). The archive directory and index are owner-only. The safety.is_credential_file predicate
+excludes login data, environment files and private keys on every path: local, WSL share, SSH, and again
 when restoring; the index refuses such rows outright, so a scanner that referenced one cannot get it archived.
 
 Standard library only.
@@ -47,7 +46,10 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import safety  # noqa: E402
 
-COUNTER_FILES = ("stats-cache.json", "state_5.sqlite", "history.jsonl", "session-store.db", "auth.json.NEVER")  # auth files are never archived
+COUNTER_FILES = ("stats-cache.json", "state_5.sqlite", "history.jsonl", "session-store.db")
+COMMIT_INTERVAL_FILES = 200
+XARGS_PARTIAL_FAILURE = 123
+DEFAULT_GREP_LIMIT = 100
 
 
 def now():
@@ -59,10 +61,10 @@ def rel_path(path):
     p = path.replace("\\", "/")
     m = re.match(r"^//wsl\$/[^/]+/(.*)$", p)
     if m:
-        return m.group(1)
+        return safety.safe_relative(m.group(1))
     m = re.match(r"^//([^/]+)/(.*)$", p)  # other UNC shares: keep the server name
     if m:
-        return "unc-%s/%s" % (m.group(1), m.group(2))
+        return safety.safe_relative("unc-%s/%s" % (m.group(1), m.group(2)))
     m = re.match(r"^([A-Za-z]):/(.*)$", p)
     if m:
         p = "%s/%s" % (m.group(1).upper(), m.group(2))
@@ -111,7 +113,7 @@ class Archive:
         self.compress = compress
         marker = os.path.join(path, ".ai-usage-ledger-archive")
         if os.path.isdir(path) and os.listdir(path) and not os.path.exists(marker) and not self._is_legacy_archive(path):
-            raise safety.UnsafeValue("archive directory %s already holds other files; the archive needs a dedicated directory (it is what `remove everything` deletes)" % path)
+            raise safety.UnsafeValue("archive directory %s already holds other files; the archive needs a dedicated directory (uninstalling the ledger deletes that directory)" % path)
         safety.private_dir(path)
         if not os.path.exists(marker):
             safety.write_private(marker, "This directory is owned by the AI usage ledger's raw-log archive. Delete the whole directory to remove the archive.\n")
@@ -205,6 +207,9 @@ class Archive:
                 continue
             local = (prefix.rstrip("/\\") + p) if prefix and not p.startswith(prefix) else p
             try:
+                if safety.is_credential_file(os.path.realpath(local)):
+                    creds += 1
+                    continue
                 st = os.stat(local)
             except OSError:
                 continue
@@ -226,7 +231,7 @@ class Archive:
                 upd += 1
             else:
                 new += 1
-            if (new + upd) % 200 == 0:
+            if (new + upd) % COMMIT_INTERVAL_FILES == 0:
                 self.db.commit()
                 log("  %s: %d new, %d updated, %.2f GB" % (host, new, upd, nbytes / 1e9))
         if creds:
@@ -269,8 +274,9 @@ class Archive:
             return 0, 0, 0
         # size+mtime first so unchanged files are not transferred (bytes mode: no CRLF translation on Windows)
         r = subprocess.run(["ssh", "-o", "BatchMode=yes", "--", target, self.REMOTE_STAT], input=("\0".join(wanted) + "\0").encode("utf-8"), capture_output=True)
-        if r.returncode not in (0, 123):  # 123: xargs ran but some files did not exist, which is expected for optional counters
+        if r.returncode not in (0, XARGS_PARTIAL_FAILURE):  # optional counters may not exist
             log("  ssh stat failed for %s: %s" % (host, safety.clean_for_terminal(r.stderr.decode("utf-8", "replace")[-300:], limit=300)))
+            return 0, 0, 0
         remote = {}
         for line in r.stdout.decode("utf-8", "replace").splitlines():
             parts = line.split(" ", 2)
@@ -286,13 +292,16 @@ class Archive:
             log("  ssh tar failed for %s: %s" % (host, safety.clean_for_terminal(err.decode("utf-8", "replace")[-300:], limit=300)))
             return 0, 0, 0
         new = upd = nbytes = 0
+        requested = set(todo)
         with tarfile.open(fileobj=io.BytesIO(out), mode="r:gz") as tf:
             for m in tf:
                 if not m.isfile():
                     continue
-                p = "/" + m.name.lstrip("./") if not m.name.startswith("/") else m.name
-                if p not in remote:  # only files we asked for, by their exact path
+                name = m.name[2:] if m.name.startswith("./") else m.name
+                p = name if name.startswith("/") else "/" + name
+                if p not in requested:  # only files we asked for, by their exact path
                     continue
+                requested.remove(p)
                 data = tf.extractfile(m).read()
                 sha = hashlib.sha256(data).hexdigest()
                 prev = known.get(p)
@@ -369,7 +378,7 @@ class Archive:
         dest, _ = self.dest_for(host, path)
         return gzip.open(dest, "rb") if self.compress else open(dest, "rb")
 
-    def grep(self, pattern, host=None, since=None, until=None, path_filter=None, limit=100, context=160, ignore_case=True):
+    def grep(self, pattern, host=None, since=None, until=None, path_filter=None, limit=DEFAULT_GREP_LIMIT, context=160, ignore_case=True):
         """Search inside the archived logs. Dates come from a timestamp-looking field on the matching line when there is one."""
         rx = re.compile(pattern.encode("utf-8"), re.IGNORECASE if ignore_case else 0)
         ts_rx = re.compile(rb'"(?:timestamp|ts|created_at|createdAt|time)"\s*:\s*"?(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}[^"]*)"?')
@@ -442,8 +451,6 @@ def archive_from_scans(archive, hosts, scans_dir, log=print):
         srcs, roots = collect_sources(scans_dir, name)
         for r in roots:  # counters that sit beside the roots
             for fn in COUNTER_FILES:
-                if fn.endswith(".NEVER"):
-                    continue
                 srcs.add(os.path.join(r, fn).replace("\\", "/") if "/" in r else os.path.join(r, fn))
         if not srcs:
             continue
@@ -476,7 +483,7 @@ def main():
     g.add_argument("--since")
     g.add_argument("--until")
     g.add_argument("--path", dest="path_filter")
-    g.add_argument("--limit", type=int, default=100)
+    g.add_argument("--limit", type=int, default=DEFAULT_GREP_LIMIT)
     g.add_argument("--json", action="store_true")
     rs = sub.add_parser("restore")
     rs.add_argument("--host", required=True)
