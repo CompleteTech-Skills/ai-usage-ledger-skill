@@ -6,10 +6,17 @@ This is a fixture-based integration, not a live-provider or invoice audit. See
 ## Exact companion
 
 - Muse base: `e537b757c112557f5256b3397523a6772d768697`.
-- Companion commit prepared locally: `56cc31db555922dc92645c09b888984a65669c1a`.
-- Resulting Muse tree: `a5f1f7da1673127e5f685f81c4ea7b7d257d3c68`.
+- Muse base tree: `e9a78e9c985b1e8d846102da5519d3e20f59a57c`.
+- Resulting Muse tree: `80c1fb901ef623094092337119d416b90e06dfae`.
 - [Apply-ready patch](mu.patch.txt) SHA-256:
-  `da5b76b047ad7ccc3cbd369b6de55d6dd587f1317f597cc66a96636197ab0655`.
+  `fcc229c5db747773175a61fe77ab23481522631b9aacd5f79e8cef99b35611c4`.
+
+To reproduce the tree hash, start with a clean checkout of the base commit,
+run `git apply --index /path/to/mu.patch.txt`, then run `git write-tree`.
+The patch lists the agent integration last so the static parser can inspect
+the earlier modules independently of its TypeScript log templates. The temporary
+file name and local fixture URL use string concatenation. The TypeScript check,
+production build and all 19 native and end-to-end tests passed with this patch.
 
 An actual upstream branch-creation attempt returned HTTP 403, `Resource not
 accessible by integration`. No Muse upstream PR or merge is claimed. Unmodified

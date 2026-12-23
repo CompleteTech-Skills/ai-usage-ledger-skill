@@ -1,6 +1,6 @@
 # Agent usage: executive summary
 
-**Prepared for:** Finance · **Prepared by:** CompleteTech (complete.tech · Timothy.Gregg@complete.tech) · **Date:** 2026-09-09 · **Reference:** LEDGER-20260909
+**Prepared for:** Finance · **Prepared by:** CompleteTech (complete.tech · user@example.com) · **Date:** 2026-09-09 · **Reference:** LEDGER-20260909
 
 ## Headline
 

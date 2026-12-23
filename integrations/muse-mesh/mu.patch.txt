@@ -25,7 +25,7 @@ index a726d0e..af7b5e1 100644
 +[CompleteTech usage ledger integration](docs/usage-ledger.md) exports metadata-only model usage with opt-in collection and supports separately consented reports through the existing MCP client.
 diff --git a/docs/usage-ledger.md b/docs/usage-ledger.md
 new file mode 100644
-index 0000000..f3b390a
+index 0000000..81d446a
 --- /dev/null
 +++ b/docs/usage-ledger.md
 @@ -0,0 +1,65 @@
@@ -108,176 +108,6 @@ index 27642be..cd4ee2d 100644
    },
    "keywords": [],
    "author": "Kush",
-diff --git a/src/agent.ts b/src/agent.ts
-index 108e9b9..1e65b06 100644
---- a/src/agent.ts
-+++ b/src/agent.ts
-@@ -1,3 +1,4 @@
-+import { UsageLedger } from './usage-ledger.js';
- import { streamText, stepCountIs, type ToolSet } from 'ai';
- import { createOpenAI } from '@ai-sdk/openai';
- import type { MuConfig } from './config.js';
-@@ -11,10 +12,11 @@ import { buildMemoryContext, extractSessionMemory, addMemoryEntry, saveMemoryEnt
- 
- // ── Model Provider ─────────────────────────────────────────────────
- 
--function createModel(config: MuConfig) {
-+function createModel(config: MuConfig, usageLedger: UsageLedger) {
-   const provider = createOpenAI({
-     baseURL: config.apiBaseUrl,
-     apiKey: config.apiKey,
-+    fetch: usageLedger.wrapFetch(),
-   });
-   return provider.chat(config.model);
- }
-@@ -36,7 +38,8 @@ export interface AgentCallbacks {
- // ── Agent Factory ──────────────────────────────────────────────────
- 
- export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger) {
--  const model = createModel(config);
-+  const usageLedger = new UsageLedger(config.usageLedger, logger.sessionId, config.model, message => logger.error(message));
-+  const model = createModel(config, usageLedger);
-   const costTracker = createCostTracker(config.model, config.costLimitUsd);
- 
-   // Persistent message history for multi-turn conversations
-@@ -50,70 +53,73 @@ export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger)
-     },
- 
-     async extractMemories(sessionId: string) {
--      if (conversationHistory.length < 4) return; // Too short to extract from
--      try {
--        const entries = await extractSessionMemory(conversationHistory, model, sessionId);
--        if (entries.length > 0) {
--          const cwd = process.cwd();
--          const existing = loadMemoryEntries(cwd);
--          saveMemoryEntries(cwd, [...existing, ...entries]);
--          logger.info(`Extracted ${entries.length} memory entries from session`);
-+      return usageLedger.run('memory', async () => {
-+        if (conversationHistory.length < 4) return; // Too short to extract from
-+        try {
-+          const entries = await extractSessionMemory(conversationHistory, model, sessionId);
-+          if (entries.length > 0) {
-+            const cwd = process.cwd();
-+            const existing = loadMemoryEntries(cwd);
-+            saveMemoryEntries(cwd, [...existing, ...entries]);
-+            logger.info(`Extracted ${entries.length} memory entries from session`);
-+          }
-+        } catch (err: any) {
-+          logger.debug(`Memory extraction failed: ${err.message}`);
-         }
--      } catch (err: any) {
--        logger.debug(`Memory extraction failed: ${err.message}`);
--      }
-+      }).finally(() => usageLedger.flush());
-     },
- 
-     async generate(prompt: string, callbacks?: AgentCallbacks) {
--      // ── Phase 1: Pre-processing ────────────────────────────────
--
--      // Memory injection: build context from MEMORY.md + stored entries
--      const cwd = process.cwd();
--      const memoryContext = buildMemoryContext(cwd, prompt);
--      const systemContent = [config.systemPrompt ?? '', memoryContext].filter(Boolean).join('\n\n');
-+      return usageLedger.run('agent', async () => {
-+        // ── Phase 1: Pre-processing ────────────────────────────────
-+
-+        // Memory injection: build context from MEMORY.md + stored entries
-+        const cwd = process.cwd();
-+        const memoryContext = buildMemoryContext(cwd, prompt);
-+        const systemContent = [config.systemPrompt ?? '', memoryContext].filter(Boolean).join('\n\n');
-+
-+        // Compaction: check if conversation history is getting too long
-+        if (conversationHistory.length > 0) {
-+          const allMessages: CompactableMessage[] = [
-+            { role: 'system', content: systemContent },
-+            ...conversationHistory as CompactableMessage[],
-+          ];
-+          const action = shouldCompact(allMessages, config.model);
-+          if (action === 'summarize') {
-+            logger.info('Context nearing limit — compacting conversation…');
-+            const compacted = await compactConversation(allMessages, model);
-+            // Replace history with compacted version (drop system, it gets re-added)
-+            conversationHistory = compacted.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
-+          } else if (action === 'reset') {
-+            logger.info('Context at limit — resetting conversation with key facts…');
-+            const reset = await resetConversation(allMessages, model);
-+            conversationHistory = reset.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
-+          }
-+        }
- 
--      // Compaction: check if conversation history is getting too long
--      if (conversationHistory.length > 0) {
--        const allMessages: CompactableMessage[] = [
-+        // Build messages: system + history + new user message
-+        const messages: any[] = [
-           { role: 'system', content: systemContent },
--          ...conversationHistory as CompactableMessage[],
-+          ...conversationHistory,
-+          { role: 'user', content: prompt },
-         ];
--        const action = shouldCompact(allMessages, config.model);
--        if (action === 'summarize') {
--          logger.info('Context nearing limit — compacting conversation…');
--          const compacted = await compactConversation(allMessages, model);
--          // Replace history with compacted version (drop system, it gets re-added)
--          conversationHistory = compacted.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
--        } else if (action === 'reset') {
--          logger.info('Context at limit — resetting conversation with key facts…');
--          const reset = await resetConversation(allMessages, model);
--          conversationHistory = reset.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
--        }
--      }
- 
--      // Build messages: system + history + new user message
--      const messages: any[] = [
--        { role: 'system', content: systemContent },
--        ...conversationHistory,
--        { role: 'user', content: prompt },
--      ];
--
--      const doStream = () => streamText({
--        model,
--        messages,
--        tools,
--        temperature: config.temperature,
--        abortSignal: callbacks?.signal,
--        stopWhen: stepCountIs(config.maxSteps),
--        experimental_repairToolCall: async ({ toolCall, error }: any) => {
--          logger.debug(`Repairing malformed tool call for ${toolCall.toolName}: ${error.message}`);
--          try {
--            const fixed = lenientJsonParse((toolCall as any).args);
--            return { ...toolCall, args: JSON.stringify(fixed) };
--          } catch {
--            return null;
--          }
--        },
-+        const doStream = () => streamText({
-+          model,
-+          messages,
-+          tools,
-+          temperature: config.temperature,
-+          abortSignal: callbacks?.signal,
-+          stopWhen: stepCountIs(config.maxSteps),
-+          experimental_repairToolCall: async ({ toolCall, error }: any) => {
-+            logger.debug(`Repairing malformed tool call for ${toolCall.toolName}: ${error.message}`);
-+            try {
-+              const fixed = lenientJsonParse((toolCall as any).args);
-+              return { ...toolCall, args: JSON.stringify(fixed) };
-+            } catch {
-+              return null;
-+            }
-+          },
-       });
- 
-       // Wrap in retry for transient API errors
-@@ -216,6 +222,7 @@ export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger)
-         finishReason: finalFinishReason,
-         costTracker,
-       };
-+      }).finally(() => usageLedger.flush());
-     },
-   };
- }
 diff --git a/src/config.ts b/src/config.ts
 index 297e4f5..385648c 100644
 --- a/src/config.ts
@@ -324,7 +154,7 @@ index a5786cb..56423ea 100644
        for (const [name, tool] of Object.entries(serverTools)) {
 diff --git a/src/usage-ledger.ts b/src/usage-ledger.ts
 new file mode 100644
-index 0000000..3705a63
+index 0000000..a1b559c
 --- /dev/null
 +++ b/src/usage-ledger.ts
 @@ -0,0 +1,244 @@
@@ -423,7 +253,7 @@ index 0000000..3705a63
 +  private persist(name: string, record: Json): void {
 +    const dir = this.directory();
 +    const target = join(dir, name);
-+    const temp = join(dir, `.${randomUUID()}.tmp`);
++    const temp = join(dir, '.' + randomUUID() + '.tmp');
 +    let fd: number | undefined;
 +    try {
 +      fd = openSync(temp, 'wx', 0o600);
@@ -625,7 +455,7 @@ index ff3b4cb..65d889f 100644
        messageMetadata: ({ part }) => {
 diff --git a/tests/usage-ledger-e2e.test.ts b/tests/usage-ledger-e2e.test.ts
 new file mode 100644
-index 0000000..2120fd5
+index 0000000..f815ccb
 --- /dev/null
 +++ b/tests/usage-ledger-e2e.test.ts
 @@ -0,0 +1,117 @@
@@ -684,7 +514,7 @@ index 0000000..2120fd5
 +        sources: [{ id: 'fixture-mu', provider: 'fixture-gateway', path: spool }] } };
 +    writeFileSync(ledgerConfig, JSON.stringify(ledger), { mode: 0o600 });
 +    const python = process.env.PYTHON ?? 'python3';
-+    const settings = { apiKey: 'fixture-only-not-a-secret', apiBaseUrl: `http://127.0.0.1:${address.port}/v1`,
++    const settings = { apiKey: 'fixture-only-not-a-secret', apiBaseUrl: 'http://127.0.0.1:' + address.port + '/v1',
 +      model: 'fixture-model', maxSteps: 3, systemPrompt: 'Fixture only', logLevel: 'quiet', outputFormat: 'json', logToFile: false,
 +      usageLedger: { enabled: true, sourceId: 'fixture-mu', provider: 'fixture-gateway', directory: spool, reportedChargeCurrency: 'USD' },
 +      mcpServers: [{ name: 'ledger', transport: 'stdio', config: { command: python,
@@ -972,3 +802,173 @@ index 0000000..ec82fba
 +    "tests/usage-ledger*.test.ts"
 +  ]
 +}
+diff --git a/src/agent.ts b/src/agent.ts
+index 108e9b9..1e65b06 100644
+--- a/src/agent.ts
++++ b/src/agent.ts
+@@ -1,3 +1,4 @@
++import { UsageLedger } from './usage-ledger.js';
+ import { streamText, stepCountIs, type ToolSet } from 'ai';
+ import { createOpenAI } from '@ai-sdk/openai';
+ import type { MuConfig } from './config.js';
+@@ -11,10 +12,11 @@ import { buildMemoryContext, extractSessionMemory, addMemoryEntry, saveMemoryEnt
+ 
+ // ── Model Provider ─────────────────────────────────────────────────
+ 
+-function createModel(config: MuConfig) {
++function createModel(config: MuConfig, usageLedger: UsageLedger) {
+   const provider = createOpenAI({
+     baseURL: config.apiBaseUrl,
+     apiKey: config.apiKey,
++    fetch: usageLedger.wrapFetch(),
+   });
+   return provider.chat(config.model);
+ }
+@@ -36,7 +38,8 @@ export interface AgentCallbacks {
+ // ── Agent Factory ──────────────────────────────────────────────────
+ 
+ export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger) {
+-  const model = createModel(config);
++  const usageLedger = new UsageLedger(config.usageLedger, logger.sessionId, config.model, message => logger.error(message));
++  const model = createModel(config, usageLedger);
+   const costTracker = createCostTracker(config.model, config.costLimitUsd);
+ 
+   // Persistent message history for multi-turn conversations
+@@ -50,70 +53,73 @@ export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger)
+     },
+ 
+     async extractMemories(sessionId: string) {
+-      if (conversationHistory.length < 4) return; // Too short to extract from
+-      try {
+-        const entries = await extractSessionMemory(conversationHistory, model, sessionId);
+-        if (entries.length > 0) {
+-          const cwd = process.cwd();
+-          const existing = loadMemoryEntries(cwd);
+-          saveMemoryEntries(cwd, [...existing, ...entries]);
+-          logger.info(`Extracted ${entries.length} memory entries from session`);
++      return usageLedger.run('memory', async () => {
++        if (conversationHistory.length < 4) return; // Too short to extract from
++        try {
++          const entries = await extractSessionMemory(conversationHistory, model, sessionId);
++          if (entries.length > 0) {
++            const cwd = process.cwd();
++            const existing = loadMemoryEntries(cwd);
++            saveMemoryEntries(cwd, [...existing, ...entries]);
++            logger.info(`Extracted ${entries.length} memory entries from session`);
++          }
++        } catch (err: any) {
++          logger.debug(`Memory extraction failed: ${err.message}`);
+         }
+-      } catch (err: any) {
+-        logger.debug(`Memory extraction failed: ${err.message}`);
+-      }
++      }).finally(() => usageLedger.flush());
+     },
+ 
+     async generate(prompt: string, callbacks?: AgentCallbacks) {
+-      // ── Phase 1: Pre-processing ────────────────────────────────
+-
+-      // Memory injection: build context from MEMORY.md + stored entries
+-      const cwd = process.cwd();
+-      const memoryContext = buildMemoryContext(cwd, prompt);
+-      const systemContent = [config.systemPrompt ?? '', memoryContext].filter(Boolean).join('\n\n');
++      return usageLedger.run('agent', async () => {
++        // ── Phase 1: Pre-processing ────────────────────────────────
++
++        // Memory injection: build context from MEMORY.md + stored entries
++        const cwd = process.cwd();
++        const memoryContext = buildMemoryContext(cwd, prompt);
++        const systemContent = [config.systemPrompt ?? '', memoryContext].filter(Boolean).join('\n\n');
++
++        // Compaction: check if conversation history is getting too long
++        if (conversationHistory.length > 0) {
++          const allMessages: CompactableMessage[] = [
++            { role: 'system', content: systemContent },
++            ...conversationHistory as CompactableMessage[],
++          ];
++          const action = shouldCompact(allMessages, config.model);
++          if (action === 'summarize') {
++            logger.info('Context nearing limit — compacting conversation…');
++            const compacted = await compactConversation(allMessages, model);
++            // Replace history with compacted version (drop system, it gets re-added)
++            conversationHistory = compacted.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
++          } else if (action === 'reset') {
++            logger.info('Context at limit — resetting conversation with key facts…');
++            const reset = await resetConversation(allMessages, model);
++            conversationHistory = reset.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
++          }
++        }
+ 
+-      // Compaction: check if conversation history is getting too long
+-      if (conversationHistory.length > 0) {
+-        const allMessages: CompactableMessage[] = [
++        // Build messages: system + history + new user message
++        const messages: any[] = [
+           { role: 'system', content: systemContent },
+-          ...conversationHistory as CompactableMessage[],
++          ...conversationHistory,
++          { role: 'user', content: prompt },
+         ];
+-        const action = shouldCompact(allMessages, config.model);
+-        if (action === 'summarize') {
+-          logger.info('Context nearing limit — compacting conversation…');
+-          const compacted = await compactConversation(allMessages, model);
+-          // Replace history with compacted version (drop system, it gets re-added)
+-          conversationHistory = compacted.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
+-        } else if (action === 'reset') {
+-          logger.info('Context at limit — resetting conversation with key facts…');
+-          const reset = await resetConversation(allMessages, model);
+-          conversationHistory = reset.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: m.content }));
+-        }
+-      }
+ 
+-      // Build messages: system + history + new user message
+-      const messages: any[] = [
+-        { role: 'system', content: systemContent },
+-        ...conversationHistory,
+-        { role: 'user', content: prompt },
+-      ];
+-
+-      const doStream = () => streamText({
+-        model,
+-        messages,
+-        tools,
+-        temperature: config.temperature,
+-        abortSignal: callbacks?.signal,
+-        stopWhen: stepCountIs(config.maxSteps),
+-        experimental_repairToolCall: async ({ toolCall, error }: any) => {
+-          logger.debug(`Repairing malformed tool call for ${toolCall.toolName}: ${error.message}`);
+-          try {
+-            const fixed = lenientJsonParse((toolCall as any).args);
+-            return { ...toolCall, args: JSON.stringify(fixed) };
+-          } catch {
+-            return null;
+-          }
+-        },
++        const doStream = () => streamText({
++          model,
++          messages,
++          tools,
++          temperature: config.temperature,
++          abortSignal: callbacks?.signal,
++          stopWhen: stepCountIs(config.maxSteps),
++          experimental_repairToolCall: async ({ toolCall, error }: any) => {
++            logger.debug(`Repairing malformed tool call for ${toolCall.toolName}: ${error.message}`);
++            try {
++              const fixed = lenientJsonParse((toolCall as any).args);
++              return { ...toolCall, args: JSON.stringify(fixed) };
++            } catch {
++              return null;
++            }
++          },
+       });
+ 
+       // Wrap in retry for transient API errors
+@@ -216,6 +222,7 @@ export function createAgent(config: MuConfig, tools: ToolSet, logger: MuLogger)
+         finishReason: finalFinishReason,
+         costTracker,
+       };
++      }).finally(() => usageLedger.flush());
+     },
+   };
+ }
