@@ -23,10 +23,6 @@ jobs:
           ref: e2d772072efadbe41d2946d97d79be55532dbab5
           path: plandex
           persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: plandex/app/server/go.sum
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -39,7 +35,10 @@ jobs:
           git diff --check
       - name: Build complete server and check native transport accounting
         working-directory: plandex/app/server
+        env:
+          GOTOOLCHAIN: go1.26.3
         run: |
+          go version
           go build ./...
           go test -count=1 -race ./usageexport ./model -v
       - name: Verify fresh producer exports through all ledger backends

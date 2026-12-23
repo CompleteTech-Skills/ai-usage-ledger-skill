@@ -42,3 +42,25 @@ python -m unittest discover -s tests -p 'test_plandex*.py' -v
 `tests/plandex_sources/usage-v1.json` is a legacy synthetic expected-format fixture. It is deliberately outside `tests/fixtures`, which the existing fixture workflow regenerates and removes. No test connects to a Plandex database, personal account or live model. PostgreSQL role enforcement is not tested because this collector has no PostgreSQL path. The collector-owned SQLite checkpoint is not a Plandex source database.
 
 The separate [native producer workflow](.github/workflows/plandex-native.yml) applies the [version-bound companion patch](integrations/plandex/README.md), compiles the complete pinned server, runs Go transport/race tests and passes freshly generated exports through SQLite/JSON/CSV and scoped reports. Gateway usage must remain coverage-only. Stock Plandex, hosted-service support, real provider billing and production deployment remain outside the validated contract. Independent review and the existing merge gates still apply. See [the integration guide](references/plandex-self-hosted.md).
+
+## SkillEvaluator Tier 1
+
+Run from a clean checkout in its documented install directory, `ai-usage-ledger`. The repository suffix `-skill` is not part of the activation key. For a local checkout named differently, use the following from its root after committing. It tests the complete tracked tree, including examples, without copying local ledger outputs.
+
+```bash
+work=$(mktemp -d) && trap 'find "$work" -depth -delete' EXIT
+mkdir -p "$work/skills/ai-usage-ledger"
+git archive HEAD | tar -x -C "$work/skills/ai-usage-ledger"
+(
+  cd "$work/skills/ai-usage-ledger" || exit 1
+  skillevaluator harness-check . -v
+  skillevaluator validate . --profile default --tiers 1 -c --no-llm \
+    -r json,markdown,sarif -o "$work/reports" --min-score 80
+)
+```
+
+The workflow uses SkillEvaluator 1.4.0 with pinned scanners. It runs without model credentials. Only complete results with passing privacy and secret checks can be published as artifacts or sent to GitHub Code Scanning. Treat the local reports as private. Review unresolved findings before sharing. The Tier 1 publication status can remain incomplete because tiers 2 and 3 have not run. An incomplete scanner is a failure.
+
+During rollout, completed failing verdicts are advisory. After P0 remediation merges, maintainers can set the repository variable `SKILLEVALUATOR_ENFORCE` to `true` and require the **Tier 1** check in branch protection. See [the invocation policy](SKILL.md#prerequisites) for the documented harness differences.
+
+The script lint rule for numeric literals also reports named constants, array indices, protocol values and POSIX modes. Keep these explicit when a public format, interoperability or file permissions require the value. Do not suppress the rule.

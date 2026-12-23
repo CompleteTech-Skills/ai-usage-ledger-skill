@@ -43,15 +43,14 @@ jobs:
           git apply --check ../ledger/integrations/muse-mesh/mu.patch.txt
           git apply ../ledger/integrations/muse-mesh/mu.patch.txt
           git diff --check
-      - uses: pnpm/action-setup@v4
-        with:
-          package_json_file: mu/package.json
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
       - name: Native dependencies, TypeScript and build
         working-directory: mu
         run: |
+          # Use the pnpm version pinned in the upstream package.json.
+          corepack enable pnpm
           pnpm install --frozen-lockfile
           pnpm exec tsc --project tsconfig.usage-ledger.json --noEmit
           pnpm build

@@ -1,0 +1,117 @@
+name: SkillEvaluator
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  tier1:
+    name: Tier 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          path: ai-usage-ledger
+          persist-credentials: false
+
+      # Use the v1.4.0 image pinned by skillevaluator ci init. Run its CLI
+      # directly so the root skill keeps its documented installation name.
+      - name: Validate the full skill with no model access
+        id: scan
+        env:
+          IMAGE: ghcr.io/nvidia/skillevaluator-tier1@sha256:8302f0d2674759782bc8f59ed78ce4a1ba3de1c4bd01e3c1c17025780f92d674
+        run: |
+          reports="$RUNNER_TEMP/skill-reports"
+          mkdir "$reports"
+          status=0
+          docker run --rm --user "$(id -u):$(id -g)" \
+            --read-only --cap-drop ALL --security-opt no-new-privileges --env HOME=/tmp \
+            --tmpfs /tmp:rw,nosuid,noexec,size=1g --env PYTHONSAFEPATH=1 \
+            --mount "type=bind,src=$GITHUB_WORKSPACE/ai-usage-ledger,dst=/skills/ai-usage-ledger,readonly" \
+            --mount "type=bind,src=$reports,dst=/reports" \
+            --workdir /skills/ai-usage-ledger --entrypoint skillevaluator "$IMAGE" \
+            validate . --profile default --tiers 1 -c -r json,markdown,sarif \
+            -o /reports --min-score 80 --no-llm --type skill \
+            > "$RUNNER_TEMP/tier1.log" 2>&1 || status=$?
+
+          # Only a completed validation verdict may be advisory. Runner
+          # failures and missing or inconsistent evidence always fail.
+          if (( status > 1 )); then
+            echo "::error::SkillEvaluator execution failed (exit $status). Reproduce locally to inspect its private log."
+            exit "$status"
+          fi
+          sarif=("$reports"/skillevaluator-output-*.sarif.json)
+          [[ ${#sarif[@]} == 1 && -s "${sarif[0]}" ]]
+          base=${sarif[0]%.sarif.json}
+          [[ -s "$base.md" && -s "$base.json" ]]
+          jq -r '"## SkillEvaluator Tier 1 — \(.overall_status)\n\nQuality \(.quality_summary[0].overall_score)/100 · \(.severity_counts.critical) critical · \(.severity_counts.high) high · \(.incomplete_scans | length) incomplete"' \
+            "$base.json" >> "$GITHUB_STEP_SUMMARY"
+          jq -e --argjson status "$status" '
+            .incomplete_scans == [] and
+            ((.overall_status == "passed" and .overall_passed == true and $status == 0) or
+             (.overall_status == "failed" and .overall_passed == false and $status == 1))
+          ' "$base.json"
+          jq -e '.runs[0].invocations[0].executionSuccessful == true' "${sarif[0]}"
+          cp "${sarif[0]}" "$RUNNER_TEMP/tier1.sarif"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          # Reports may contain source excerpts. Keep them off the public
+          # runner log and withhold publication if either privacy check fails.
+          if jq -e '[.results[] | select(.validator == "Secrets Detection" or .validator == "PII Scan") | .passed] == [true,true]' "$base.json" >/dev/null; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Reports withheld. Review the privacy checks locally."
+          fi
+
+      - name: Retain JSON, Markdown and SARIF reports
+        if: steps.scan.outputs.publish == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skillevaluator-tier1
+          path: ${{ runner.temp }}/skill-reports/skillevaluator-output-*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload complete results to GitHub Code Scanning
+        if: >-
+          ${{ steps.scan.outputs.publish == 'true' && github.actor != 'dependabot[bot]' &&
+              (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Only the runner's built-in GitHub CLI needs access to the job token.
+          endpoint="repos/$GITHUB_REPOSITORY/code-scanning/sarifs"
+          gzip -c "$RUNNER_TEMP/tier1.sarif" | base64 -w 0 > "$RUNNER_TEMP/sarif.b64"
+          id=$(jq -n --rawfile data "$RUNNER_TEMP/sarif.b64" \
+            '{commit_sha:env.GITHUB_SHA, ref:env.GITHUB_REF, sarif:$data}' |
+            gh api --method POST "$endpoint" --input - --jq '.id')
+          test -n "$id"
+          for attempt in {1..30}; do
+            status=$(gh api "$endpoint/$id" --jq '.processing_status')
+            case "$status" in
+              complete) echo "Code Scanning accepted the report."; exit 0 ;;
+              pending) sleep 4 ;;
+              *) echo "::error::SARIF processing failed."; exit 1 ;;
+            esac
+          done
+          echo "::error::SARIF processing timed out."
+          exit 1
+
+      # After P0 fixes merge, set the repository variable to true and
+      # require the Tier 1 check in branch protection.
+      - name: Apply the Tier 1 verdict
+        if: steps.scan.outputs.status == '1'
+        env:
+          ENFORCE: ${{ vars.SKILLEVALUATOR_ENFORCE }}
+        run: |
+          if [[ "$ENFORCE" == true ]]; then
+            echo "::error::Tier 1 validation failed. See the reports."
+            exit 1
+          fi
+          echo "::warning::Tier 1 validation failed in advisory mode. See the reports."
