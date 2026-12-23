@@ -7,15 +7,17 @@ This is a fixture-based integration, not a live-provider or invoice audit. See
 
 - Muse base: `e537b757c112557f5256b3397523a6772d768697`.
 - Muse base tree: `e9a78e9c985b1e8d846102da5519d3e20f59a57c`.
-- Resulting Muse tree: `80c1fb901ef623094092337119d416b90e06dfae`.
+- Resulting Muse tree: `cbd96fcf27c43b76974cd90b5b569f180688c772`.
 - [Apply-ready patch](mu.patch.txt) SHA-256:
-  `fcc229c5db747773175a61fe77ab23481522631b9aacd5f79e8cef99b35611c4`.
+  `966a94c028a72c33545831847663d8487400d91c6b382a4ec77646b03490abd8`.
 
 To reproduce the tree hash, start with a clean checkout of the base commit,
 run `git apply --index /path/to/mu.patch.txt`, then run `git write-tree`.
 The patch lists the agent integration last so the static parser can inspect
 the earlier modules independently of its TypeScript log templates. The temporary
-file name and local fixture URL use string concatenation. The TypeScript check,
+file name and local fixture URL use string concatenation. The fixture generates
+a fresh UUID for the loopback provider and verifies that the value is absent
+from its recorded usage. The TypeScript check,
 production build and all 19 native and end-to-end tests passed with this patch.
 
 An actual upstream branch-creation attempt returned HTTP 403, `Resource not

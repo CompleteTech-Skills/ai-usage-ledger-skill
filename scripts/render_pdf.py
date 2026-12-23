@@ -96,9 +96,9 @@ def build_pdf(md, cfg, out_path):
     margin = 0.85 * inch
     avail = W - 2 * margin
     st = {
-        "h1": ParagraphStyle("h1", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=ink, spaceAfter=10, spaceBefore=4),
-        "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=accent, spaceBefore=12, spaceAfter=6),
-        "h3": ParagraphStyle("h3", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=ink, spaceBefore=8, spaceAfter=4),
+        "h1": ParagraphStyle("h1", fontName="Helvetica-Bold", fontSize=20, leading=24, textColor=ink, spaceAfter=10, spaceBefore=4, keepWithNext=True),
+        "h2": ParagraphStyle("h2", fontName="Helvetica-Bold", fontSize=13, leading=16, textColor=accent, spaceBefore=12, spaceAfter=6, keepWithNext=True),
+        "h3": ParagraphStyle("h3", fontName="Helvetica-Bold", fontSize=11, leading=14, textColor=ink, spaceBefore=8, spaceAfter=4, keepWithNext=True),
         "p": ParagraphStyle("p", fontName="Helvetica", fontSize=9.6, leading=13.5, textColor=ink, spaceAfter=6),
         "li": ParagraphStyle("li", fontName="Helvetica", fontSize=9.6, leading=13.5, textColor=ink),
         "cell": ParagraphStyle("cell", fontName="Helvetica", fontSize=8.6, leading=11, textColor=ink),

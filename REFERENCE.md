@@ -122,7 +122,7 @@ Rendered figures are API-equivalents at list price, not invoices. Attribution ru
 
 ![Dashboard preview](assets/examples/example.png)
 
-Example files: [Onboarding transcript](assets/examples/example-onboarding.md) · [Study (Markdown)](assets/examples/example.md) · [HTML dashboard](assets/examples/example.html) · [HTML study](assets/examples/example-study.html) · [Executive summary Markdown](assets/examples/example-executive-summary.md) · [PDF](assets/examples/example.pdf) · [DOCX](assets/examples/example.docx) · [Document preview](assets/examples/example-document.png)
+[Onboarding transcript](assets/examples/example-onboarding.md) · [Study (Markdown)](assets/examples/example.md) · [HTML dashboard](assets/examples/example.html) · [HTML study](assets/examples/example-study.html) · [Executive summary Markdown](assets/examples/example-executive-summary.md) · [Document preview](assets/examples/example-document.png)
 
 **Study and executive summary: synthetic fixture data across ten tools**
 
@@ -134,7 +134,18 @@ Example files: [Onboarding transcript](assets/examples/example-onboarding.md) ·
 
 ![Executive summary preview](assets/examples/example-document.png)
 
-Generate them:
+To reproduce the PDF and DOCX from the checked-in summary, install the optional renderers in `requirements.txt` and run the command below. The repository keeps the source and PNG preview so the security scan can inspect the full package. The Quality workflow builds both document formats on every change.
+
+```bash
+python3 scripts/render_pdf.py --markdown assets/examples/example-executive-summary.md \
+  --logo assets/logo.png --title 'Agent usage: executive summary' --date 2026-09-09 \
+  --doc-type 'REPORTING · SUMMARY' \
+  --footer 'CompleteTech LLC · Innovation at Every Integration · complete.tech · API-equivalent figures at list price, not an invoice' \
+  --out tests/out/preview/example.pdf --docx tests/out/preview/example.docx \
+  --png tests/out/preview/example-document.png
+```
+
+To regenerate the study and executive summary from synthetic logs, run the full fixture pipeline.
 
 ```bash
 python3 tests/make_fixtures.py

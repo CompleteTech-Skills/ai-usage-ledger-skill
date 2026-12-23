@@ -455,13 +455,14 @@ index ff3b4cb..65d889f 100644
        messageMetadata: ({ part }) => {
 diff --git a/tests/usage-ledger-e2e.test.ts b/tests/usage-ledger-e2e.test.ts
 new file mode 100644
-index 0000000..f815ccb
+index 0000000..731f5d4
 --- /dev/null
 +++ b/tests/usage-ledger-e2e.test.ts
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,119 @@
 +/** Real Muse + pinned AI SDK + loopback deterministic provider + real Python MCP. */
 +import assert from 'node:assert/strict';
 +import test from 'node:test';
++import { randomUUID } from 'node:crypto';
 +import { createServer } from 'node:http';
 +import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 +import { tmpdir } from 'node:os';
@@ -514,7 +515,7 @@ index 0000000..f815ccb
 +        sources: [{ id: 'fixture-mu', provider: 'fixture-gateway', path: spool }] } };
 +    writeFileSync(ledgerConfig, JSON.stringify(ledger), { mode: 0o600 });
 +    const python = process.env.PYTHON ?? 'python3';
-+    const settings = { apiKey: 'fixture-only-not-a-secret', apiBaseUrl: 'http://127.0.0.1:' + address.port + '/v1',
++    const settings = { apiKey: randomUUID(), apiBaseUrl: 'http://127.0.0.1:' + address.port + '/v1',
 +      model: 'fixture-model', maxSteps: 3, systemPrompt: 'Fixture only', logLevel: 'quiet', outputFormat: 'json', logToFile: false,
 +      usageLedger: { enabled: true, sourceId: 'fixture-mu', provider: 'fixture-gateway', directory: spool, reportedChargeCurrency: 'USD' },
 +      mcpServers: [{ name: 'ledger', transport: 'stdio', config: { command: python,
@@ -571,6 +572,7 @@ index 0000000..f815ccb
 +    assert.ok(records.some(r => r.operation === 'web'));
 +    assert.ok(records.some(r => r.operation === 'memory'));
 +    assert.ok(!JSON.stringify(records).includes('PRIVATE'));
++    assert.ok(!JSON.stringify(records).includes(settings.apiKey));
 +    const receipt = { verification: 'deterministic-loopback-fixture; no live provider', first_import: first,
 +      initial_summary: before, replay_import: replay, initial_cost: price, final_summary: after,
 +      native_requests: requestCount, native_final_records: records.length, native_source_commit: 'e537b757c112557f5256b3397523a6772d768697' };
