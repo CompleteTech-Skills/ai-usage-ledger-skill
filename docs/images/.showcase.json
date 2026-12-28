@@ -1,0 +1,160 @@
+{
+ "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
+ "evidence": {
+  "config_sha256": "9372e1d3d308adcf6d38edd4a30699f9ff8e768ce924a3eee25d11e67a0385b2",
+  "inputs": {
+   "description": "Compile local AI coding-agent usage into a de-duplicated, priced ledger with optional CompleteTech LLC branding.",
+   "icon_sha256": "431f1512ad8377a27e47e7e991df31a0ffdc86ce1b34b385948ff29d52d72dd2",
+   "language": "Python",
+   "license": "MIT",
+   "override_sha256": "66b60625e7a7f9b9945d8a72d69e186aa43c0f21da8fbacd5758d8417611a414",
+   "owner": "CompleteTech-Skills",
+   "repo": "ai-usage-ledger-skill",
+   "topics": [
+    "agent-skills",
+    "agentic-ai",
+    "claude-skill",
+    "codex-skill",
+    "completetech",
+    "llm",
+    "python",
+    "reportlab",
+    "usage-tracking"
+   ],
+   "type": "agent-skills",
+   "visibility": "public"
+  },
+  "missing": [],
+  "outputs": {
+   "README.md": {
+    "sha256": "6bf753840720682c4e6026b8ef9b5f18e3fefb6051e99e8273234ff90679557d"
+   },
+   "assets/examples/example.png": {
+    "sha256": "fa3677544145cb0724a4289dfceb89279c44cae40564a1fae8e50388d075f9d1"
+   },
+   "docs/images/banner.png": {
+    "sha256": "2b5d862d23b80debb58461b2f9b38213b703e8baf6c63f48f4fa5666faca3796"
+   },
+   "docs/images/card.svg": {
+    "sha256": "42a415f35defebb975079a87b87c11c020083731f5236a5337ca2493488b1f35"
+   }
+  },
+  "pending_jobs": false,
+  "scope": "recorded-outputs",
+  "version": 1
+ },
+ "fingerprint": "6397ec8e232602ad020067e0f2718aaa964ae6807553136969b7340d1e950437",
+ "inputs": {
+  "description": "Compile local AI coding-agent usage into a de-duplicated, priced ledger with optional CompleteTech LLC branding.",
+  "icon_sha256": "431f1512ad8377a27e47e7e991df31a0ffdc86ce1b34b385948ff29d52d72dd2",
+  "language": "Python",
+  "license": "MIT",
+  "override_sha256": "66b60625e7a7f9b9945d8a72d69e186aa43c0f21da8fbacd5758d8417611a414",
+  "owner": "CompleteTech-Skills",
+  "repo": "ai-usage-ledger-skill",
+  "topics": [
+   "agent-skills",
+   "agentic-ai",
+   "claude-skill",
+   "codex-skill",
+   "completetech",
+   "llm",
+   "python",
+   "reportlab",
+   "usage-tracking"
+  ],
+  "type": "agent-skills",
+  "visibility": "public"
+ },
+ "outputs": {
+  "banner.png": {
+   "bytes": 158965,
+   "chips": [
+    {
+     "box": [
+      520,
+      240.8,
+      205.2,
+      38
+     ],
+     "kind": "key",
+     "source": "override",
+     "text": "Append-only store"
+    },
+    {
+     "box": [
+      737.2,
+      240.8,
+      170.0,
+      38
+     ],
+     "kind": "attr",
+     "source": "topics",
+     "text": "Claude · Codex"
+    },
+    {
+     "box": [
+      919.2,
+      240.8,
+      96.1,
+      38
+     ],
+     "kind": "attr",
+     "source": "meta",
+     "text": "Python"
+    },
+    {
+     "box": [
+      1027.3,
+      240.8,
+      63.6,
+      38
+     ],
+     "kind": "attr",
+     "source": "license",
+     "text": "MIT"
+    }
+   ],
+   "fingerprint": "6397ec8e232602ad020067e0f2718aaa964ae6807553136969b7340d1e950437",
+   "icon_source": "repo",
+   "px": [
+    2560,
+    720
+   ],
+   "repository_id": 1362947747,
+   "scale": 2,
+   "sha256": "2b5d862d23b80debb58461b2f9b38213b703e8baf6c63f48f4fa5666faca3796"
+  },
+  "card.svg": {
+   "bytes": 30915,
+   "fingerprint": "6397ec8e232602ad020067e0f2718aaa964ae6807553136969b7340d1e950437",
+   "repository_id": 1362947747,
+   "sha256": "42a415f35defebb975079a87b87c11c020083731f5236a5337ca2493488b1f35"
+  }
+ },
+ "provenance": {
+  "fingerprint": "6397ec8e232602ad020067e0f2718aaa964ae6807553136969b7340d1e950437",
+  "first_run_at": "2026-12-28T22:56:48Z",
+  "last_changed_at": "2026-12-28T22:56:48Z",
+  "last_run_at": "2026-12-28T22:56:48Z",
+  "publisher": "CompleteTech LLC",
+  "run_count": 1,
+  "skill": "github-showcase-skill",
+  "skill_url": "https://github.com/CompleteTech-Skills/github-showcase-skill",
+  "skill_version": "1.0.0",
+  "standard": "ct-std-v1",
+  "surfaces": [
+   "README.md",
+   "assets/examples/example.png",
+   "docs/images/banner.png",
+   "docs/images/card.svg"
+  ],
+  "target": {
+   "id": "CompleteTech-Skills/ai-usage-ledger-skill",
+   "kind": "repo"
+  }
+ },
+ "schema": 1,
+ "skill_version": "1.0.0",
+ "standard": "ct-std-v1"
+}

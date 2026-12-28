@@ -1,0 +1,5 @@
+for: CompleteTech-Skills/ai-usage-ledger-skill
+subtitle: Local AI coding-agent usage, priced and de-duplicated
+chips:
+  key:
+  - Append-only store
