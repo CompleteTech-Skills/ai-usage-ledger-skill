@@ -145,7 +145,7 @@ including the private temporary DB/WAL snapshot and supported-version limits.
 
 ## Brand Notes
 
-Reports remain neutral until the operator explicitly chooses branding. Authorized CompleteTech output uses the existing local logo and the [CompleteTech report preset](examples/report_config.completetech.json). During real onboarding, the existing `--brand-preset completetech` option selects that preset. Preserve approved custom settings instead of forcing a company identity on personal reports.
+Reports remain neutral until the operator explicitly chooses branding. Authorized CompleteTech output uses the [existing local logo](assets/logo.png) and the [CompleteTech report preset](examples/report_config.completetech.json). During real onboarding, the existing `--brand-preset completetech` option selects that preset. Preserve approved custom settings instead of forcing a company identity on personal reports.
 
 Carry evidence, source coverage, price snapshot, attribution confidence, artifact paths, approved brand and approval status to the next specialist. API-equivalent figures are estimates, not proof of a provider invoice or permission to bill.
 
