@@ -114,7 +114,7 @@ def smoke_pipeline() -> None:
 def run_report_tests() -> None:
     for pattern in ("test_pricing.py", "test_scoped_report.py", "test_lifetime_reconciliation.py",
                     "test_package_mini_swe.py", "test_goose*.py", "test_conversation_export.py",
-                    "test_account_claims.py", "test_ledger_sql.py", "test_office_publish_check.py",
+                    "test_account_claims.py", "test_ledger_sql.py", "test_low_storage.py", "test_office_publish_check.py",
                     "test_parser_evidence.py", "test_claude_identity_evidence.py"):
         run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", pattern, "-v"])
     print("report, account, store, parser and publication suites ok")
