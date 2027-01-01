@@ -3,7 +3,6 @@ import csv
 import hashlib
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -11,6 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
+
+from fixture_env import fixture_env
+from test_security import run as run_fixture
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -27,7 +29,7 @@ class LowStorageTests(unittest.TestCase):
 
     def fixture(self, kind="sqlite", capture=True):
         home = self.root / kind
-        with patch.dict(os.environ, AI_USAGE_LEDGER_HOME=str(home)), patch.object(ledger, "local_tz_name", return_value="UTC"):
+        with patch.dict(os.environ, fixture_env(home), clear=True), patch.object(ledger, "local_tz_name", return_value="UTC"):
             cfg = ledger.default_config()
             cfg["prompts"]["capture"] = capture
             ledger.set_dotted(cfg, "store.kind", kind)
@@ -53,9 +55,7 @@ class LowStorageTests(unittest.TestCase):
 
     @staticmethod
     def cli(home, *args):
-        result = subprocess.run([sys.executable, str(SCRIPTS / "ledger.py"), *args],
-                                env=dict(os.environ, AI_USAGE_LEDGER_HOME=str(home)),
-                                capture_output=True, text=True, timeout=60)
+        result = run_fixture([sys.executable, str(SCRIPTS / "ledger.py"), *args], env=fixture_env(home), timeout=60)
         if result.returncode:
             raise AssertionError(result.stderr)
 
@@ -220,4 +220,7 @@ class LowStorageTests(unittest.TestCase):
         home = self.fixture()
         with self.assertRaisesRegex(AssertionError, "one-shot options.*--low-storage"):
             self.cli(home, "run", "--scheduled", "--low-storage")
+        for options, reason in ((["--anonymize"], "wrapper flags"), (["--until", "2099-01-01"], "wrapper expiry")):
+            with self.subTest(options=options), self.assertRaisesRegex(AssertionError, reason + ".*python3 scripts/ledger.py schedule install"):
+                self.cli(home, "run", "--scheduled", *options)
         self.assertFalse((home / "ledger.sqlite").exists())

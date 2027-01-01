@@ -516,14 +516,16 @@ def do_run(args):
         if cfg.get("archive", {}).get("raw_logs"):
             flags.append("archive")
         passed = [f for f, on in (("anonymize", getattr(args, "anonymize", False)), ("archive", getattr(args, "archive", False))) if on]
+        consent_hint = "Run python3 scripts/ledger.py schedule install to review and consent again."
         if sorted(passed) != sorted(flags):
-            raise SystemExit("scheduled run refused: the invocation's flags (%s) differ from the consented configuration (%s); the wrapper was edited. Re-run `schedule install`." % (", ".join(passed) or "none", ", ".join(flags) or "none"))
+            raise SystemExit("scheduled run refused: wrapper flags (%s) differ from the consented configuration (%s). %s" %
+                             (", ".join(passed) or "none", ", ".join(flags) or "none", consent_hint))
         if (getattr(args, "until", None) or None) != (sch.get("expires") or None):
-            raise SystemExit("scheduled run refused: the invocation's expiry differs from the consented configuration; re-run `schedule install`.")
+            raise SystemExit("scheduled run refused: wrapper expiry differs from the consented configuration. " + consent_hint)
         mat = schedule.material_config(home_dir(), sys.executable, sch.get("frequency") or "daily", sch.get("time") or "03:00", sch.get("weekday") or "mon", flags, sch.get("expires"), cfg.get("manifest_path"))
         ok, why = schedule.check_consent(home_dir(), mat)
         if not ok:
-            raise SystemExit("scheduled run refused: %s. Re-run `python3 scripts/ledger.py schedule install` to review and consent again." % why)
+            raise SystemExit("scheduled run refused: %s. %s" % (why, consent_hint))
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.time()
     if cfg["detect"].get("on_every_run", True) and not args.no_detect:
