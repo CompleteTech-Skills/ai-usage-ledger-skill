@@ -12,12 +12,25 @@ Start with [Before You Start](../SKILL.md#before-you-start). Run these commands 
 | `run` | Scans approved roots, appends new calls, refreshes the dashboard and study. |
 | `run --hosts workstation --tools codex,claude-code` | Limits the scan by manifest host and tool. Use `--skip-tools` to omit selected tools or `--no-detect` to retain a reviewed manifest. This does not remove historical records. |
 | `run --no-scan` | Rebuilds reports from the store after correcting rules or prices. |
+| `run --low-storage` | Compiles directly from the store for this run. Combine with `--no-scan --no-detect` to reuse the current scans and manifest or `--anonymize` for a second, pseudonymised report. |
 | `export --table events --format csv --out events.csv` | Exports events, sessions or authorised prompts. Formats include CSV, JSON and JSONL. Choose a new, private output path. |
 | `run --anonymize` | Also prepares a separate anonymised copy. Add `--no-scan` when a refresh is unnecessary. |
 | `publish-check <directory>` | Checks an output path for identifying details. Accepts individual files, ZIP, DOCX and PDF. Add `--term` for other private markers. Findings require review. |
 | `reinit` | Starts a fresh configuration and sets the former store aside with a timestamp. Obtain explicit authorisation before this change. |
 
 For a one-off pipeline without a durable store, run `python3 scripts/run_pipeline.py --manifest <approved-manifest>`. Limit its stages with `--only report,analyze,build` when scan outputs already exist. The [onboarding instructions](../SKILL.md#prerequisites) link to a synthetic demonstration.
+
+### Rebuilding with less disk space
+
+```bash
+python3 scripts/ledger.py run --no-scan --no-detect --low-storage
+```
+
+The compiler reads timestamp-ordered events from the store, skips the JSONL exports and writes the final CSV without a disk sort. The dashboard, study, ZIP, `compiled/all_events.csv`, session tables and authorised prompt outputs remain available. The anonymised build also skips exports and excludes prompts. Capture, archive and retention settings stay unchanged.
+
+Each report is built in a private directory in its working directory. Allow space for the new report alongside the old one. If replacing files fails or is interrupted, the ledger tries to restore the previous files. A forced stop or failed rollback can leave private `.ledger-report-*-previous/` directories with originals. Preserve these for recovery and verify the reports before reuse.
+
+This one-run option is unavailable in scheduled wrappers. Existing `store-export/` files remain untouched and may be stale. Omit `--low-storage` to refresh them, or use `python3 scripts/ledger.py export --table events --format jsonl --out <new-private-file>` for a separate persistent export. Give concurrent runs separate ledger homes and working directories.
 
 ## Preferences
 
@@ -62,7 +75,7 @@ The `acct()` and `bill()` SQL functions apply the same account rules used in the
 | Location | Contents |
 |---|---|
 | Ledger home | `config.json`, `manifest.json`, `accounts.json`, `pricing.json`, `report_config.json`, `anonymize-map.json`, `logs/` and one of `ledger.sqlite`, `ledger-json/`, `ledger-csv/`. |
-| `scans/` and `store-export/` | Per-host inventory, event and session data, any opted-in prompt text, and intermediate exports. |
+| `scans/` and `store-export/` | Per-host inventory, event and session data, any opted-in prompt text, and intermediate exports. `--low-storage` skips the intermediate exports. |
 | `compiled/` | `all_events.csv`, grouped CSVs, subscription comparisons, `SUMMARY.md`, `summary.json`, `analysis.json` and the dashboard `agent-ledger.html`. |
 | `reports/` | Dated study and ZIP with Markdown, HTML, data, pricing, README and checksums. Account data is excluded by default. Explicit `package_accounts` also adds a sensitivity notice. |
 | `documents/` | Ledger documents generated from compiled evidence. |

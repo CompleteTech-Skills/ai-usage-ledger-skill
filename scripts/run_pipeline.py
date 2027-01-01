@@ -287,6 +287,7 @@ def sha256(path):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--manifest", required=True)
+    ap.add_argument("--report-stage", help=argparse.SUPPRESS)  # ledger.py's private low-storage build
     ap.add_argument("--only", default="scan,report,analyze,build", help="comma list of steps: scan,report,analyze,build")
     ap.add_argument("--hosts", default=None, help="comma list of host names to scan (default all)")
     ap.add_argument("--python", default=sys.executable)
@@ -298,10 +299,19 @@ def main():
     work = os.path.abspath(os.path.join(mdir0, M.get("workdir", ".")))
     safety.private_dir(work)  # everything below the working directory holds scan and report data
     scans = os.path.join(work, "scans")
-    compiled = os.path.join(work, "compiled")
-    reports = os.path.join(work, "reports")
+    output = work
+    if a.report_stage:
+        output = os.path.abspath(safety.check_path(a.report_stage))
+        if (steps != {"analyze", "build"} or os.path.dirname(output) != work or os.path.islink(output)
+                or not os.path.basename(output).startswith(".ledger-report-") or not os.path.isdir(output)):
+            raise safety.UnsafeValue("Invalid report staging directory or pipeline stages")
+    compiled = os.path.join(output, "compiled")
+    reports = os.path.join(output, "reports")
     date = M.get("snapshot_date") or datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    pkg = os.path.join(reports, "%s_%s" % (M.get("package_prefix", "AI_Usage_Ledger"), date))
+    package_name = "%s_%s" % (M.get("package_prefix", "AI_Usage_Ledger"), date)
+    if a.report_stage and os.path.basename(package_name) != package_name:
+        raise safety.UnsafeValue("The staged package name must be a single directory name")
+    pkg = os.path.join(reports, package_name)
     for d in (scans, compiled, reports):
         safety.private_dir(d)  # compiled tables and reports embed project paths and account labels
     mdir = os.path.dirname(os.path.abspath(a.manifest))
@@ -312,8 +322,9 @@ def main():
     accounts = safety.check_account_map(rel(M.get("accounts")))
     include_accounts = bool(accounts and os.path.isfile(accounts) and M.get("package_accounts") is True)
     package_map = os.path.join(pkg, "accounts.json")
-    if "build" in steps and os.path.lexists(package_map) and (not include_accounts or os.path.islink(package_map) or safety.has_file_alias(package_map)):
-        raise safety.UnsafeValue("The output package already contains an account map. Choose a new package prefix before building.")
+    for path in {package_map, os.path.join(work, "reports", package_name, "accounts.json")}:
+        if "build" in steps and os.path.lexists(path) and (not include_accounts or os.path.islink(path) or safety.has_file_alias(path)):
+            raise safety.UnsafeValue("The output package already contains an account map. Choose a new package prefix before building.")
     config = rel(M.get("report_config"))
     for p in (pricing, accounts, config):
         safety.warn_if_writable(p, log)

@@ -1534,29 +1534,45 @@ def external_sort_csv(src, dst, header_line, chunk_rows=400000):
             pass
 
 
-def _report_events(patterns):
-    """Stream report inputs, omitting Claude placeholders and duplicate Goose requests."""
-    goose_report_seen = set()
+def _jsonl_events(patterns):
     for pat in patterns:
         for p in sorted(glob.glob(pat)):
             sys.stderr.write("reading %s\n" % p)
             with open(p, "rb") as fh:
                 for raw in fh:
                     try:
-                        e = json.loads(raw)
+                        yield json.loads(raw)
                     except (ValueError, RecursionError):
                         continue
-                    if e.get("model") == "<synthetic>" and not e.get("total"):
-                        continue  # Claude Code placeholder rows, no API call behind them
-                    if e.get("tool") == "goose" and e.get("request_id"):
-                        key = (e.get("host"), e["request_id"])
-                        if key in goose_report_seen:
-                            continue
-                        goose_report_seen.add(key)
-                    yield e
 
 
-def cmd_report(a):
+def _report_events(patterns, rows=None):
+    """Apply identical exclusions to JSONL and directly supplied store rows."""
+    goose_report_seen = set()
+    for e in _jsonl_events(patterns) if rows is None else rows:
+        if e.get("model") == "<synthetic>" and not e.get("total"):
+            continue  # Claude Code placeholder rows, no API call behind them
+        if e.get("tool") == "goose" and e.get("request_id"):
+            key = (e.get("host"), e["request_id"])
+            if key in goose_report_seen:
+                continue
+            goose_report_seen.add(key)
+        yield e
+
+
+def _metadata_rows(patterns):
+    for pat in patterns or []:
+        for p in glob.glob(pat):
+            with open(p, "rb") as fh:
+                for raw in fh:
+                    try:
+                        yield json.loads(raw)
+                    except Exception:
+                        continue
+
+
+def cmd_report(a, *, ordered_events=None, session_rows=None, prompt_rows=None):
+    """Compile scanner files or a ledger's timestamp-ordered events and associated metadata."""
     _private_dir(a.out_dir)
     cols = ["ts", "date", "tool", "host", "session", "kind", "model", "effort", "entrypoint", "version", "cwd",
             "input_uncached", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h", "output", "reasoning", "total",
@@ -1590,9 +1606,14 @@ def cmd_report(a):
     AC = load_accounts(a.accounts)
     n_events = 0
     unsorted = os.path.join(a.out_dir, "all_events.unsorted.csv")
-    with _private_open(unsorted, "w", newline="") as f:
+    final = os.path.join(a.out_dir, "all_events.csv")
+    header = ",".join(cols) + "\n"
+    # All store backends yield timestamp order. Only scanner files need a disk merge sort.
+    with _private_open(unsorted if ordered_events is None else final, "w", newline="") as f:
+        if ordered_events is not None:
+            f.write(header)
         w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
-        for e in _report_events(a.events):
+        for e in _report_events(a.events, ordered_events):
             n_events += 1
             cost, nocache, priced_as, assumed = price_event(e, pricing)
             e["api_cost_usd"] = round(cost, EVENT_COST_DECIMALS)
@@ -1615,9 +1636,9 @@ def cmd_report(a):
                 r["sessions"].add(e.get("session"))
     # sort merged CSV by timestamp (first column) without holding it in memory: a Python external merge sort,
     # no shell involved (paths never become part of a command line)
-    final = os.path.join(a.out_dir, "all_events.csv")
-    external_sort_csv(unsorted, final, ",".join(cols) + "\n")
-    os.remove(unsorted)
+    if ordered_events is None:
+        external_sort_csv(unsorted, final, header)
+        os.remove(unsorted)
     sys.stderr.write("merged %d events\n" % n_events)
 
     def write_agg(name, keynames, d):
@@ -1642,15 +1663,7 @@ def cmd_report(a):
     by_account, by_account_month, by_account_host, by_plan, by_billing_month = R["by_account"], R["by_account_month"], R["by_account_host"], R["by_plan"], R["by_billing_month"]
 
     # sessions meta merge
-    sessions = []
-    for pat in a.sessions or []:
-        for p in glob.glob(pat):
-            with open(p, "rb") as fh:
-                for raw in fh:
-                    try:
-                        sessions.append(json.loads(raw))
-                    except Exception:
-                        pass
+    sessions = _metadata_rows(a.sessions) if session_rows is None else session_rows
     sess_tok = {(r["tool"], r["host"], r["session"]): r for r in by_sess}
     scols = ["tool", "host", "session", "kind", "first_ts", "last_ts", "model", "originator", "version", "cwd", "title", "user_msgs", "tool_calls", "calls", "total_tokens", "output_tokens", "sqlite_tokens_used", "bytes", "archived", "parent", "file"]
     with _private_open(os.path.join(a.out_dir, "all_sessions.csv"), "w", newline="") as f:
@@ -1664,16 +1677,7 @@ def cmd_report(a):
             w.writerow(s)
 
     # prompts merge
-    prompts = []
-    for pat in a.prompts or []:
-        for p in glob.glob(pat):
-            with open(p, "rb") as fh:
-                for raw in fh:
-                    try:
-                        prompts.append(json.loads(raw))
-                    except Exception:
-                        pass
-    prompts.sort(key=lambda p: p.get("ts") or "")
+    prompts = sorted(_metadata_rows(a.prompts) if prompt_rows is None else prompt_rows, key=lambda p: p.get("ts") or "")
     with _private_open(os.path.join(a.out_dir, "all_prompts.jsonl"), "w") as f:
         for p in prompts:
             f.write(json.dumps(p) + "\n")

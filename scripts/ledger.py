@@ -4,6 +4,7 @@ ledger.py - the one entry point people and agents use day to day.
 
     python3 scripts/ledger.py init            # first-run onboarding (interactive on a terminal, defaults with --yes)
     python3 scripts/ledger.py run             # scan every configured host, append new calls to the store, rebuild the reports
+    python3 scripts/ledger.py run --no-scan --low-storage  # compile directly from the store without JSONL exports
     python3 scripts/ledger.py status          # what is configured, what is stored, when it last ran
     python3 scripts/ledger.py export --format csv --out events.csv
     python3 scripts/ledger.py run --anonymize # also build a publishable copy: hosts, projects, accounts pseudonymised
@@ -31,6 +32,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -42,7 +44,7 @@ import detect_hosts  # noqa: E402
 import ledger_archive  # noqa: E402
 import ledger_store  # noqa: E402
 import schedule  # noqa: E402
-from safety import check_account_map, check_path, clean_for_terminal, private_account_name, private_account_path  # noqa: E402
+from safety import check_account_map, check_path, clean_for_terminal, private_account_name, private_account_path, private_dir  # noqa: E402
 
 CONFIG_VERSION = 3  # 2: detect.wsl defaults off (implicit True withdrawn unless detect.explicit); 3: manifest/consent reconciled with detect.wsl
 SALT_BYTES = 16
@@ -506,7 +508,7 @@ def do_run(args):
         # a scheduled run may only do what was consented to: no host re-detection, no one-shot options, and the
         # complete manifest, the flags actually passed and the schedule must still hash to the consented configuration
         args.no_detect = True
-        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan") if vars(args).get(n)]
+        one_shot = [n for n in ("hosts", "tools", "skip_tools", "no_scan", "low_storage") if vars(args).get(n)]
         if one_shot:
             raise SystemExit("scheduled run refused: one-shot options are not allowed under --scheduled (%s)" % ", ".join("--" + n.replace("_", "-") for n in one_shot))
         sch = cfg.get("schedule") or {}
@@ -514,14 +516,16 @@ def do_run(args):
         if cfg.get("archive", {}).get("raw_logs"):
             flags.append("archive")
         passed = [f for f, on in (("anonymize", getattr(args, "anonymize", False)), ("archive", getattr(args, "archive", False))) if on]
+        consent_hint = "Run python3 scripts/ledger.py schedule install to review and consent again."
         if sorted(passed) != sorted(flags):
-            raise SystemExit("scheduled run refused: the invocation's flags (%s) differ from the consented configuration (%s); the wrapper was edited. Re-run `schedule install`." % (", ".join(passed) or "none", ", ".join(flags) or "none"))
+            raise SystemExit("scheduled run refused: wrapper flags (%s) differ from the consented configuration (%s). %s" %
+                             (", ".join(passed) or "none", ", ".join(flags) or "none", consent_hint))
         if (getattr(args, "until", None) or None) != (sch.get("expires") or None):
-            raise SystemExit("scheduled run refused: the invocation's expiry differs from the consented configuration; re-run `schedule install`.")
+            raise SystemExit("scheduled run refused: wrapper expiry differs from the consented configuration. " + consent_hint)
         mat = schedule.material_config(home_dir(), sys.executable, sch.get("frequency") or "daily", sch.get("time") or "03:00", sch.get("weekday") or "mon", flags, sch.get("expires"), cfg.get("manifest_path"))
         ok, why = schedule.check_consent(home_dir(), mat)
         if not ok:
-            raise SystemExit("scheduled run refused: %s. Re-run `python3 scripts/ledger.py schedule install` to review and consent again." % why)
+            raise SystemExit("scheduled run refused: %s. %s" % (why, consent_hint))
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
     t0 = time.time()
     if cfg["detect"].get("on_every_run", True) and not args.no_detect:
@@ -571,26 +575,94 @@ def do_run(args):
                 added["prompts"] += a
                 skipped["prompts"] += s
     print("store: added %s, already present %s%s" % (json.dumps(added), json.dumps(skipped), "" if capture else " (prompt capture off)"))
-    # materialise the whole store for the report step, then analyse and build
-    export_dir = os.path.join(work, "store-export")
-    paths = ledger_store.export_jsonl(st, export_dir)
-    counts = st.counts()
-    compiled = os.path.join(work, "compiled")
-    inv = os.path.join(scans, "*", "inventory.*.json")
-    run([py, os.path.join(HERE, "compile_ai_logs.py"), "report", "--events", paths["events"][0], "--sessions", paths["sessions"][0], "--prompts", paths["prompts"][0],
-         "--inventory", inv, "--pricing", cfg["pricing_path"], "--accounts", cfg["accounts_path"], "--out-dir", compiled])
-    run([py, pipeline, "--manifest", manifest, "--only", "analyze,build"])
-    anon_out = None
-    if args.anonymize or cfg.get("anonymize", {}).get("on_every_run"):
-        anon_out = build_anonymized(cfg, st, work, py, pipeline)
-    meta = {"started_at": started, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seconds": round(time.time() - t0, 1),
-            "added": added, "skipped": skipped, "store_counts": counts, "workdir": work, "anonymized": anon_out, "archive": archive_summary}
-    st.record_run(meta)
-    st.close()
+    try:
+        low_storage = getattr(args, "low_storage", False)
+        compiled = os.path.join(work, "compiled")
+        inv = os.path.join(scans, "*", "inventory.*.json")
+        if low_storage:
+            counts = st.counts()
+            _compile_from_store(st, work, inv, cfg["pricing_path"], cfg["accounts_path"], manifest)
+        else:
+            paths = ledger_store.export_jsonl(st, os.path.join(work, "store-export"))
+            counts = st.counts()
+            run([py, os.path.join(HERE, "compile_ai_logs.py"), "report", "--events", paths["events"][0], "--sessions", paths["sessions"][0], "--prompts", paths["prompts"][0],
+                 "--inventory", inv, "--pricing", cfg["pricing_path"], "--accounts", cfg["accounts_path"], "--out-dir", compiled])
+            run([py, pipeline, "--manifest", manifest, "--only", "analyze,build"])
+        anon_out = None
+        if args.anonymize or cfg.get("anonymize", {}).get("on_every_run"):
+            anon_out = build_anonymized(cfg, st, work, py, pipeline, low_storage=low_storage)
+        meta = {"started_at": started, "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "seconds": round(time.time() - t0, 1),
+                "added": added, "skipped": skipped, "store_counts": counts, "workdir": work, "anonymized": anon_out, "archive": archive_summary}
+        st.record_run(meta)
+    finally:
+        st.close()
     print("run recorded: %s events in store (%s added this run), %.0fs" % (counts["events"], added["events"], meta["seconds"]))
 
 
-def build_anonymized(cfg, st, work, py, pipeline):
+def _publish_reports(stage, work):
+    """Publish just the files created by this run. Keep rollback copies on the same filesystem."""
+    def on_error(exc):
+        raise exc  # a skipped directory would leave a mixed set of reports
+
+    # Outside the auto-cleaned stage so an interrupted rollback leaves recoverable originals.
+    previous = stage + "-previous"
+    os.mkdir(previous, 0o700)
+    journal = []
+    try:
+        for src_dir, _, files in os.walk(stage, onerror=on_error):
+            rel = os.path.relpath(src_dir, stage)
+            dest_dir = os.path.join(work, rel)
+            if os.path.islink(dest_dir):
+                raise OSError("report output directory is a symbolic link: %s" % dest_dir)
+            private_dir(dest_dir)
+            old_dir = os.path.join(previous, rel)
+            os.makedirs(old_dir, mode=0o700, exist_ok=True)
+            for name in sorted(files):
+                src, dest, old = (os.path.join(d, name) for d in (src_dir, dest_dir, old_dir))
+                journal.append((src, dest, old))
+                if os.path.lexists(dest):
+                    if os.path.islink(dest) or not os.path.isfile(dest):
+                        raise OSError("report output is not a regular file: %s" % dest)
+                    os.replace(dest, old)
+                os.replace(src, dest)
+    except BaseException:
+        rollback_error = None
+        for src, dest, old in reversed(journal):
+            try:
+                if os.path.exists(old):
+                    os.replace(old, dest)
+                elif not os.path.exists(src):  # new file, no prior version
+                    os.replace(dest, src)
+            except OSError as exc:
+                rollback_error = exc
+        if rollback_error:
+            raise OSError("Report rollback incomplete. Preserve originals in %s" % previous) from rollback_error
+        shutil.rmtree(previous)
+        raise
+    shutil.rmtree(previous)
+
+
+def _compile_from_store(st, work, inventory, pricing, accounts, manifest, an=None):
+    """Stream store rows and publish only after the compiler, analysis and build succeed."""
+    import compile_ai_logs
+    private_dir(check_path(work))
+    with tempfile.TemporaryDirectory(prefix=".ledger-report-", dir=work) as stage:
+        args = argparse.Namespace(out_dir=os.path.join(stage, "compiled"), inventory=[check_path(inventory)], pricing=check_path(pricing),
+                                  accounts=check_path(accounts), events=[], sessions=[], prompts=[])
+        events, sessions = iter(st.iter_events()), st.iter_table("sessions")
+        if an is None:
+            prompts = st.iter_table("prompts")
+        else:
+            events, sessions = map(an.event, events), map(an.session_row, sessions)
+            prompts = ()  # never read prompt rows for the anonymised tree
+        compile_ai_logs.cmd_report(args, ordered_events=events, session_rows=sessions, prompt_rows=prompts)
+        run([sys.executable, os.path.join(HERE, "run_pipeline.py"), "--manifest", manifest,
+             "--only", "analyze,build", "--report-stage", stage])
+        _publish_reports(stage, work)
+        print("reports published under %s" % clean_for_terminal(work))
+
+
+def build_anonymized(cfg, st, work, py, pipeline, *, low_storage=False):
     """A second compiled/ + reports/ tree under <workdir>/anonymized with hosts, projects and accounts pseudonymised."""
     salt = cfg.setdefault("anonymize", {}).get("salt")
     if not salt:
@@ -601,20 +673,20 @@ def build_anonymized(cfg, st, work, py, pipeline):
     export = os.path.join(root, "store-export")
     scans = os.path.join(root, "scans")
     compiled = os.path.join(root, "compiled")
-    for d in (export, scans, compiled):
+    for d in (scans, compiled):
         os.makedirs(d, exist_ok=True)
-    ev = os.path.join(export, "events.anon.jsonl")
-    se = os.path.join(export, "sessions.anon.jsonl")
-    n = 0
-    # the exports and config copies are pseudonymised, but the tree still describes the owner's machines and accounts
-    # (the pseudonyms map back through anonymize-map.json), so every file is created owner-only like the store itself
-    with open_private(ev) as fh:
-        for e in st.iter_events():
-            fh.write(json.dumps(an.event(e)) + "\n")
-            n += 1
-    with open_private(se) as fh:
-        for s in st.iter_table("sessions"):
-            fh.write(json.dumps(an.session_row(s)) + "\n")
+    if not low_storage:
+        ev = os.path.join(export, "events.anon.jsonl")
+        se = os.path.join(export, "sessions.anon.jsonl")
+        n = 0
+        # Pseudonyms map back through anonymize-map.json, so every file is created owner-only.
+        with open_private(ev) as fh:
+            for e in st.iter_events():
+                fh.write(json.dumps(an.event(e)) + "\n")
+                n += 1
+        with open_private(se) as fh:
+            for s in st.iter_table("sessions"):
+                fh.write(json.dumps(an.session_row(s)) + "\n")
     # inventories: one anonymised copy per real host
     import glob as _glob
     for p in _glob.glob(os.path.join(work, "scans", "*", "inventory.*.json")):
@@ -636,7 +708,6 @@ def build_anonymized(cfg, st, work, py, pipeline):
     rc.setdefault("extra_limitations", []).append("Anonymised: host names, working directories, session ids and account identities are replaced by salted pseudonyms; source paths and prompts are removed.")
     rc_path = os.path.join(root, "report_config.json")
     write_json_private(rc_path, rc)
-    an.save_map()
     with open(cfg["pricing_path"], encoding="utf-8") as fh:
         pricing = json.load(fh)
     pricing_anon = {"_comment": "Price tables only; operator notes removed for publication.", "models": pricing.get("models", {}), "fallback_by_tool": pricing.get("fallback_by_tool", {})}
@@ -647,13 +718,21 @@ def build_anonymized(cfg, st, work, py, pipeline):
         pricing_anon["subscriptions"] = {t: {"name": v.get("name"), "monthly_usd": v.get("monthly_usd")} for t, v in pricing["subscriptions"].items() if isinstance(v, dict)}
     pricing_path = os.path.join(root, "pricing.json")
     write_json_private(pricing_path, pricing_anon)
-    run([py, os.path.join(HERE, "compile_ai_logs.py"), "report", "--events", ev, "--sessions", se, "--inventory", os.path.join(scans, "*", "inventory.*.json"),
-         "--pricing", pricing_path, "--accounts", acc_path, "--out-dir", compiled])
+    inventory = os.path.join(scans, "*", "inventory.*.json")
+    if not low_storage:
+        an.save_map()
+        run([py, os.path.join(HERE, "compile_ai_logs.py"), "report", "--events", ev, "--sessions", se, "--inventory", inventory,
+             "--pricing", pricing_path, "--accounts", acc_path, "--out-dir", compiled])
     manifest = {"_comment": "generated for the anonymised build", "workdir": ".", "timezone": cfg.get("timezone", "UTC"), "package_prefix": cfg.get("package_prefix", "AI_Usage_Ledger") + "_anonymized",
                 "pricing": pricing_path, "accounts": acc_path, "report_config": rc_path, "hosts": []}
     mpath = os.path.join(root, "manifest.json")
     write_json_private(mpath, manifest)
-    run([py, pipeline, "--manifest", mpath, "--only", "analyze,build"])
+    if low_storage:
+        _compile_from_store(st, root, inventory, pricing_path, acc_path, mpath, an)
+        n = st.counts()["events"]
+        an.save_map()
+    else:
+        run([py, pipeline, "--manifest", mpath, "--only", "analyze,build"])
     print("anonymised copy: %s (%d events; private map at %s)" % (root, n, os.path.join(home_dir(), "anonymize-map.json")))
     return root
 
@@ -1065,6 +1144,7 @@ def main():
     r.add_argument("--tools", help="comma list of tools to scan (e.g. copilot-cli,opencode,openclaw); others are left out of this run")
     r.add_argument("--skip-tools", help="comma list of tools to leave out of this run (e.g. codex,claude-code)")
     r.add_argument("--no-scan", action="store_true", help="rebuild from the store without rescanning")
+    r.add_argument("--low-storage", action="store_true", help="compile directly from the store, leaving existing store-export files untouched")
     r.add_argument("--no-detect", action="store_true", help="do not refresh the manifest from detection")
     r.add_argument("--anonymize", action="store_true", help="also build the anonymised copy under <workdir>/anonymized")
     r.add_argument("--archive", action="store_true", help="also archive the raw log files this once (archive.raw_logs=y does it every run)")

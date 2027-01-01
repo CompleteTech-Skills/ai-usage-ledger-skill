@@ -77,6 +77,10 @@ The fixture test should print `ALL OK`. The example manifest writes under `tests
 
 For real use, first read the disclosure in [SKILL.md](SKILL.md), confirm the source and retention scope, then follow its `python scripts/ledger.py init`, `run` and `status` workflow. Do not substitute an unattended `init --yes` for informed operator choices.
 
+### Rebuild full reports with less disk space
+
+For an initialized ledger, run `python scripts/ledger.py run --no-scan --no-detect --low-storage` to compile directly from stored events. You still get the dashboard, study package and `compiled/all_events.csv`. This option leaves previous JSONL exports untouched, including when combined with `--anonymize`. See [report outputs and persistent exports](references/ledger-commands.md#rebuilding-with-less-disk-space).
+
 ### Report usage since midnight
 
 For an initialized ledger, create a report from the stored events in your timezone:
